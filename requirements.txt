@@ -1,0 +1,4 @@
+langgraph==1.2.25
+langchain-core==1.8.5
+python-dotenv==1.2.4
+
