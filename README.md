@@ -51,11 +51,12 @@ flowchart TD
     P3 --> Slice["برش زمانی CSV/JSON: کشف Candidate_RPM و Plateau"]
     Slice --> P4["فاز 4: اثبات پایداری 10 دقیقه با constant-arrival-rate"]
     P4 --> Check4{"SLA و ثبات شیب p95 پاس شد؟"}
+    Check4 -- "خطا زیر ۱٪ و نقض مکرر p95 در تمام پله‌ها" --> P6
     Check4 -- "خیر: کاهش 10 درصد نرخ" --> P4
     Check4 -- "بله" --> Gate5{"نرخ هدف تحت SLA محقق شد؟"}
     Gate5 -- "بله" --> P5["فاز 5: شبیه ساز ترافیک طبیعی ramping-arrival-rate"] --> P6
-    Gate5 -- "خیر" --> P6["فاز 6: تحلیل و اعتبارسنجی گرافانا CPU/RAM/Load"]
-    P6 --> P7["فاز 7: صدور گزارش عملکرد نهایی"]
+    Gate5 -- "خیر" --> P6["فاز 6: تحلیل Vision و اعتبارسنجی گرافانا CPU/RAM/Load"]
+    P6 --> P7["فاز 7: صدور گزارش جامع پر-تست با تایید رندر GLFM"]
 ```
 
 ---
@@ -65,17 +66,25 @@ flowchart TD
 ```text
 .
 ├── AGENTS.md                 # راهنمای معماری و قواعد مهندسی پروژه
+├── .agents/                  # قوانین مهندسی (GLFM/SLA/Taxonomy) و مهارت گزارش‌دهی
 ├── docs/                     # مستندات طراحی ماشین حالت، تحلیل پله‌ای، استاندارد k6 و نقشه راه
+├── src/                      # هسته اصلی اجرا و ارکستراسیون پلتفرم
+│   ├── cli.py                # رابط خط فرمان برای اجرا و بازیابی چک‌پوینت‌های SqliteSaver
+│   ├── graph/                # تعریف State، زیرگراف اتصال VM و ماشین حالت ۸ مرحله‌ای LangGraph
+│   ├── llm/                  # لایه انتزاعی مدل زبانی و تحلیل تصویر (Gemini / OpenAI-compatible)
+│   └── tools/                # پارس cURL، آنالایزر JSON/CSV k6، رانر SSH، کلاینت Git و گزارش‌ساز GLFM
+├── scripts/                  # اسکریپت‌های کمکی اتصال و اعتبارسنجی (تست اتصال مخزن Git)
 ├── templates/                # قالب پارامتریک k6، اسکریپت‌های مرجع و رانر ریموت
+├── tests/                    # تست‌های واحد و یکپارچه End-to-End با SqliteSaver و Dry-Run
 ├── examples/                 # مثال‌های آموزشی و عملی LangGraph (از جمله Hello Graph)
-├── reports/                  # گزارش‌های طراحی و پیشرفت
-├── requirements.txt          # وابستگی‌های پایتون (LangGraph, LangChain Core, python-dotenv)
+├── reports/                  # گزارش‌های طراحی و پیشرفت پروژه
+├── requirements.txt          # وابستگی‌های پایتون (LangGraph, LangChain Core, Pydantic, pytest)
 └── .env.example              # الگوی متغیرهای محیطی (کلیدها و مشخصات اتصال محرمانه)
 ```
 
 ---
 
-## راه‌اندازی و اجرای سریع
+## راه‌اندازی، اجرا و تست
 
 ### ۱. ساخت محیط مجازی و نصب وابستگی‌ها
 
@@ -87,13 +96,20 @@ pip install -r requirements.txt
 
 ### ۲. تنظیم متغیرهای محیطی
 
-فایل `.env.example` را به `.env` کپی کرده و مقادیر محلی خود را تنظیم کنید (فایل `.env` در `.gitignore` قرار دارد و در مخزن ذخیره نمی‌شود):
+فایل `.env.example` را به `.env` کپی کرده و مقادیر محلی خود را تنظیم کنید (فایل `.env` و پوشه `runs/` در `.gitignore` قرار دارند و در مخزن ذخیره نمی‌شوند):
 
 ```bash
 cp .env.example .env
 ```
 
-### ۳. اجرای گراف نمونه اولیه (`Hello Graph`)
+### ۳. اجرای تست‌های واحد و یکپارچه و CLI گراف
+
+```bash
+./.venv/bin/pytest -v
+./.venv/bin/python -m src.cli --thread-id run_demo --config-json path/to/config.json
+```
+
+### ۴. اجرای گراف نمونه اولیه (`Hello Graph`)
 
 ```bash
 ./.venv/bin/python examples/01_hello_graph.py
@@ -108,3 +124,4 @@ cp .env.example .env
 * **لایه مدل و پایش اجرا:** `LangChain Core` و `LangSmith`
 * **مانیتورینگ و همبستگی منابع:** `Grafana` / `Prometheus`
 * **لایه سرویس دائم‌کار (در نقشه راه):** `FastAPI` + `Redis / Celery` + یکپارچه‌سازی با Git Issue
+

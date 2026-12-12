@@ -37,7 +37,7 @@ touch "${LOCAL_LOG}"
 ln -sfn "$(basename "${LOCAL_LOG}")" "${TARGET_DIR}/latest_${SCRIPT_NAME%.*}.log"
 
 echo "════════════════════════════════════════════════════════════════════"
-echo "  [Farashenasa Remote Test Runner]                                  "
+echo "  [Distributed k6 Remote Test Runner]                              "
 echo "  سرور تست ریموت : ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_PORT}     "
 echo "  پوشه در سرور   : ${REMOTE_DIR}                                     "
 echo "  اسکریپت اجرا   : ${SCRIPT_NAME}                                    "

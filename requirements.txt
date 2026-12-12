@@ -1,4 +1,9 @@
 langgraph==1.2.25
 langchain-core==1.8.5
+langgraph-checkpoint-sqlite>=2.0.0
+langchain-google-genai>=2.0.0
+langchain-openai>=0.3.0
 python-dotenv==1.2.4
-
+requests>=2.31.0
+pydantic>=2.7.4
+pytest>=8.0.0

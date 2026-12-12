@@ -3,6 +3,7 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
 
 # Environment & secrets
 .env
@@ -11,6 +12,7 @@ __pycache__/
 
 # Test outputs & logs
 results/
+runs/
 logs/
 *.log
 
