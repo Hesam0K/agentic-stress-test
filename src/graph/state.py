@@ -24,12 +24,19 @@ class StressTestState(TypedDict, total=False):
     breakpoint_p95_ms: float
     execution_mode: Literal["vm", "local"]
     remote_media_dir: str
+    local_media_dir: str
     local_media_files: List[str]
     ramping_stages: List[Dict[str, Any]]
     cool_down_sec: float
     max_phase4_attempts: int
     interactive_approval: bool
     verify_gitlab_markdown: bool
+    skip_grafana: bool
+    active_workers: Optional[int]
+    infra_notes: str
+    extra_context: str
+    request_timeout_sec: int
+    parse_extra_context_with_llm: bool
 
     # Discovered contract (Phase 0)
     target_url: str

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import mimetypes
 import os
+import re
 import subprocess
+import threading
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -14,14 +17,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
-
 from langchain_core.messages import HumanMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from pydantic import BaseModel
 
 from src.graph.state import StressTestState
 from src.graph.vm_subgraph import ConnectivityProbeFn, build_vm_connectivity_subgraph
-from src.llm import extract_text, get_llm, supports_vision
+from src.llm import extract_text, get_llm, load_llm_config, supports_vision
 from src.tools.curl_discovery import build_curl_command, infer_success_checks, parse_curl
 from src.tools.gitlab_client import GitLabClient
 from src.tools.glfm_reporter import TestRunReportItem, build_final_stress_report, preview_and_verify_glfm
@@ -45,6 +48,32 @@ from src.tools.vm_runner import (
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 TEMPLATE_PATH = PROJECT_ROOT / "templates" / "k6_parametric_template.js"
+_LOG_LOCK = threading.Lock()
+
+
+def resolve_run_root(project_root: Path, issue_iid: int = 0, run_id: str = "") -> Path:
+    """Resolve an isolated per-run directory (runs/issue_<iid>/<run_id> or runs/<run_id>)."""
+    clean_run = "".join(ch if (ch.isalnum() or ch in {"_", "-"}) else "_" for ch in str(run_id or "").strip())
+    if issue_iid and clean_run:
+        return project_root / "runs" / f"issue_{issue_iid}" / clean_run
+    if issue_iid:
+        return project_root / "runs" / f"issue_{issue_iid}"
+    return project_root / "runs" / (clean_run or "manual_run")
+
+
+def append_run_log(run_root: Path, stage: str, message: str) -> None:
+    """Append a masked timestamped event line to `<run_root>/debug.log` for UI diagnostics."""
+    try:
+        run_root.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        safe_msg = mask_sensitive_text(str(message)).replace("\r", " ").strip()
+        line = f"[{ts}] [{stage}] {safe_msg}\n"
+        log_path = run_root / "debug.log"
+        with _LOG_LOCK:
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
 
 RunnerFn = Callable[[Literal["vm", "local"], str, str, Path, Dict[str, str], Path, bool], K6RunResult]
 DiscoveryFn = Callable[[StressTestState], tuple[int, Any, str]]
@@ -136,7 +165,94 @@ def _build_base_env(state: StressTestState) -> Dict[str, str]:
         env["FILE_SPEC_JSON"] = json.dumps(state["file_specs"], ensure_ascii=False)
     if state.get("success_checks"):
         env["SUCCESS_CHECKS_JSON"] = json.dumps(state["success_checks"], ensure_ascii=False)
+    if state.get("request_timeout_sec"):
+        env["TIMEOUT"] = f"{int(state['request_timeout_sec'])}s"
     return env
+
+
+class ExtraContextExtraction(BaseModel):
+    """Structured overrides and analysis notes extracted from free-text user notes."""
+
+    active_workers: Optional[int] = None
+    skip_grafana: Optional[bool] = None
+    execution_mode: Optional[Literal["vm", "local"]] = None
+    request_timeout_sec: Optional[int] = None
+    target_rpm: Optional[float] = None
+    sla_p95_ms: Optional[float] = None
+    analysis_summary: str = ""
+
+
+_DIGITS_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+def extract_extra_context(text: str, use_llm: bool = True) -> ExtraContextExtraction:
+    """Parse free-text supplementary notes into execution overrides and infra context."""
+    raw = (text or "").strip()
+    if not raw:
+        return ExtraContextExtraction()
+
+    norm = raw.translate(_DIGITS_TRANS)
+    lower = norm.lower()
+
+    workers: Optional[int] = None
+    m_work = re.search(r"(\d+)\s*(?:تا\s*)?(?:ورکر|worker|workers)", lower) or re.search(
+        r"(?:ورکر\w*|worker\w*)[^\d\n]{0,16}(\d+)", lower
+    )
+    if m_work:
+        workers = int(m_work.group(1))
+
+    timeout_sec: Optional[int] = None
+    m_to = re.search(r"(?:تایم[‌\s\-]?اوت|timeout)[^\d\n]{0,16}(\d+)", lower)
+    if m_to:
+        timeout_sec = int(m_to.group(1))
+
+    target_rpm: Optional[float] = None
+    m_rpm = re.search(r"(?:نرخ\s*هدف|target[\s_]*rpm)[^\d\n]{0,16}(\d+(?:\.\d+)?)", lower)
+    if m_rpm:
+        target_rpm = float(m_rpm.group(1))
+
+    skip_graf: Optional[bool] = None
+    if any(k in lower for k in ("بدون گرافانا", "گرافانا ندارد", "گرافانا نداریم", "skip grafana", "no grafana")):
+        skip_graf = True
+
+    exec_mode: Optional[Literal["vm", "local"]] = None
+    if any(k in lower for k in ("حالت محلی", "از سیستم خودم", "اجرای محلی", "local mode")):
+        exec_mode = "local"
+
+    base = ExtraContextExtraction(
+        active_workers=workers,
+        skip_grafana=skip_graf,
+        execution_mode=exec_mode,
+        request_timeout_sec=timeout_sec,
+        target_rpm=target_rpm,
+        analysis_summary=raw,
+    )
+
+    if use_llm:
+        try:
+            cfg = load_llm_config()
+            if cfg.api_key:
+                llm = get_llm(role="analyst").with_structured_output(ExtraContextExtraction)
+                prompt = (
+                    "Extract any explicit stress-test execution overrides and clean Persian infrastructure notes "
+                    "from this free-text user note. Only set override fields if explicitly stated; preserve the notes concisely.\n\n"
+                    f"USER NOTE:\n{raw}"
+                )
+                ai_res = llm.invoke(prompt)
+                if isinstance(ai_res, ExtraContextExtraction):
+                    return ExtraContextExtraction(
+                        active_workers=ai_res.active_workers if ai_res.active_workers is not None else base.active_workers,
+                        skip_grafana=ai_res.skip_grafana if ai_res.skip_grafana is not None else base.skip_grafana,
+                        execution_mode=ai_res.execution_mode or base.execution_mode,
+                        request_timeout_sec=ai_res.request_timeout_sec or base.request_timeout_sec,
+                        target_rpm=ai_res.target_rpm or base.target_rpm,
+                        sla_p95_ms=ai_res.sla_p95_ms or base.sla_p95_ms,
+                        analysis_summary=(ai_res.analysis_summary or "").strip() or raw,
+                    )
+        except Exception:
+            pass
+
+    return base
 
 
 def _history_entry(
@@ -195,6 +311,7 @@ def build_stress_test_graph(
     checkpointer: Any = None,
     runner_fn: Optional[RunnerFn] = None,
     probe_fn: Optional[ConnectivityProbeFn] = None,
+    local_probe_fn: Optional[ConnectivityProbeFn] = None,
     discovery_fn: Optional[DiscoveryFn] = None,
 ):
     """Build and compile the 8-stage adaptive LangGraph stress testing workflow."""
@@ -211,13 +328,20 @@ def build_stress_test_graph(
         )
     )
     discover_probe = discovery_fn or _default_discovery_probe
-    vm_subgraph = build_vm_connectivity_subgraph(probe_fn=probe_fn)
+    vm_subgraph = build_vm_connectivity_subgraph(probe_fn=probe_fn, local_probe_fn=local_probe_fn)
+
+    def _run_root(state: StressTestState) -> Path:
+        return resolve_run_root(
+            PROJECT_ROOT,
+            int(state.get("issue_iid") or 0),
+            str(state.get("run_id") or "manual_run"),
+        )
 
     def _results_dir(state: StressTestState) -> Path:
-        issue_iid = state.get("issue_iid", 0)
-        run_id = state.get("run_id", "manual_run")
-        base = PROJECT_ROOT / "runs" / (f"issue_{issue_iid}" if issue_iid else run_id) / "results"
-        return base
+        return _run_root(state) / "results"
+
+    def _log(state: StressTestState, stage: str, msg: str) -> None:
+        append_run_log(_run_root(state), stage, msg)
 
     def _run_stage(
         state: StressTestState,
@@ -225,22 +349,62 @@ def build_stress_test_graph(
         env: Dict[str, str],
         collect_csv: bool = False,
     ) -> tuple[K6RunResult, str, str]:
+        _log(state, test_id, f"Starting k6 ({state.get('execution_mode', 'vm')} | scenario={env.get('SCENARIO_TYPE')})")
         t_start = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        res = exec_fn(
-            state.get("execution_mode", "vm"),
-            state.get("run_id", "run"),
-            test_id,
-            TEMPLATE_PATH,
-            env,
-            _results_dir(state),
-            collect_csv,
-        )
+        stream_cb = lambda line: _log(state, test_id, line)
+        if runner_fn is None:
+            res = execute_k6_test(
+                mode=state.get("execution_mode", "vm"),
+                run_id=state.get("run_id", "run"),
+                test_id=test_id,
+                script_path=TEMPLATE_PATH,
+                env_vars=env,
+                local_results_dir=_results_dir(state),
+                collect_csv=collect_csv,
+                log_callback=stream_cb,
+            )
+        else:
+            params = inspect.signature(runner_fn).parameters
+            if "log_callback" in params or len(params) >= 8:
+                res = exec_fn(  # type: ignore[call-arg]
+                    state.get("execution_mode", "vm"),
+                    state.get("run_id", "run"),
+                    test_id,
+                    TEMPLATE_PATH,
+                    env,
+                    _results_dir(state),
+                    collect_csv,
+                    log_callback=stream_cb,
+                )
+            else:
+                res = exec_fn(
+                    state.get("execution_mode", "vm"),
+                    state.get("run_id", "run"),
+                    test_id,
+                    TEMPLATE_PATH,
+                    env,
+                    _results_dir(state),
+                    collect_csv,
+                )
         t_end = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        m = res.metrics
+        if m:
+            _log(
+                state,
+                test_id,
+                f"Finished exit={res.exit_code} aborted={res.aborted_early} reqs={m.total_requests} err={m.error_rate*100:.2f}% rpm={m.rpm:.2f} p95={m.p95_ms:.1f}ms",
+            )
+        else:
+            _log(state, test_id, f"Finished exit={res.exit_code} with NO metrics JSON.")
         return res, t_start, t_end
 
     def phase0_parse_curl_node(state: StressTestState) -> Dict[str, Any]:
         parsed = parse_curl(state["curl_command"])
-        return {
+        raw_notes = str(state.get("extra_context") or state.get("infra_notes") or "").strip()
+        use_llm = bool(state.get("parse_extra_context_with_llm", state.get("cool_down_sec", 45.0) > 0))
+        extracted = extract_extra_context(raw_notes, use_llm=use_llm) if raw_notes else ExtraContextExtraction()
+
+        updates: Dict[str, Any] = {
             "status": "RUNNING",
             "target_url": parsed.url,
             "target_host": parsed.host,
@@ -254,6 +418,34 @@ def build_stress_test_graph(
             "phase4_attempts": 0,
             "phase5_executed": False,
         }
+        if raw_notes:
+            updates["infra_notes"] = extracted.analysis_summary or raw_notes
+            if extracted.active_workers is not None:
+                updates["active_workers"] = extracted.active_workers
+            if extracted.skip_grafana is True:
+                updates["skip_grafana"] = True
+            if extracted.execution_mode:
+                updates["execution_mode"] = extracted.execution_mode
+            if extracted.request_timeout_sec:
+                updates["request_timeout_sec"] = extracted.request_timeout_sec
+            if extracted.target_rpm:
+                updates["target_rpm"] = extracted.target_rpm
+            if extracted.sla_p95_ms:
+                updates["sla_p95_ms"] = extracted.sla_p95_ms
+            _log(
+                {**state, **updates},
+                "phase0_extra_context",
+                f"Extracted from free-text notes: workers={updates.get('active_workers', state.get('active_workers'))}, "
+                f"skip_grafana={updates.get('skip_grafana', state.get('skip_grafana'))}, "
+                f"timeout={updates.get('request_timeout_sec', state.get('request_timeout_sec'))}",
+            )
+
+        _log(
+            {**state, **updates},
+            "phase0_parse_curl",
+            f"Parsed {parsed.method} {parsed.host}:{parsed.port} file_fields={list(parsed.file_fields.keys())}",
+        )
+        return updates
 
     def phase0_contract_probe_node(state: StressTestState) -> Dict[str, Any]:
         if state.get("status") == "BLOCKED":
@@ -266,6 +458,7 @@ def build_stress_test_graph(
         if file_fields and not file_specs:
             primary_field = next(iter(file_fields.keys()))
             if state.get("execution_mode", "vm") == "vm":
+                _log(state, "phase0_contract_probe", "Checking/syncing media cache on Test Runner VM...")
                 remote_src = state.get("remote_media_dir", "")
                 local_paths = [Path(p) for p in (state.get("local_media_files") or [])]
                 abs_dir, cached_names = ensure_vm_media_cache(
@@ -278,10 +471,24 @@ def build_stress_test_graph(
                     mime, _ = mimetypes.guess_type(fname)
                     file_specs.append({primary_field: {"path": fname, "name": fname, "mime": mime or "video/mp4"}})
             else:
-                for raw_path in state.get("local_media_files") or [file_fields[primary_field]]:
-                    p = Path(raw_path)
-                    mime, _ = mimetypes.guess_type(p.name)
-                    file_specs.append({primary_field: {"path": str(p), "name": p.name, "mime": mime or "video/mp4"}})
+                local_dir = str(state.get("local_media_dir") or "").strip()
+                if local_dir and Path(local_dir).is_dir():
+                    abs_local_dir = str(Path(local_dir).resolve())
+                    local_entries = sorted(
+                        p.name for p in Path(local_dir).iterdir() if p.is_file() and not p.name.startswith(".")
+                    )
+                    if local_entries:
+                        data_dir = abs_local_dir
+                        for fname in local_entries:
+                            mime, _ = mimetypes.guess_type(fname)
+                            file_specs.append(
+                                {primary_field: {"path": fname, "name": fname, "mime": mime or "video/mp4"}}
+                            )
+                if not file_specs:
+                    for raw_path in state.get("local_media_files") or [file_fields[primary_field]]:
+                        p = Path(raw_path)
+                        mime, _ = mimetypes.guess_type(p.name)
+                        file_specs.append({primary_field: {"path": str(p), "name": p.name, "mime": mime or "video/mp4"}})
 
         probe_state = dict(state)
         probe_state["data_dir"] = data_dir
@@ -294,7 +501,13 @@ def build_stress_test_graph(
 
         http_code, body, err = 0, None, ""
         for attempt in range(1, max_retries + 1):
+            _log(state, "phase0_contract_probe", f"Probe attempt {attempt}/{max_retries} -> {probe_state.get('target_url')}")
             http_code, body, err = discover_probe(probe_state)  # type: ignore[arg-type]
+            _log(
+                state,
+                "phase0_contract_probe",
+                f"Attempt {attempt}/{max_retries} result: HTTP {http_code} ({err or 'ok'})",
+            )
             if http_code != 0 and http_code < 500:
                 break
             if attempt < max_retries and retry_delay > 0:
@@ -303,6 +516,7 @@ def build_stress_test_graph(
         if http_code == 0 or http_code >= 500:
             body_detail = json.dumps(body, ensure_ascii=False) if isinstance(body, (dict, list)) else str(body or "")
             detail = " | ".join(part for part in (err, mask_sensitive_text(body_detail)[:600]) if part)
+            _log(state, "phase0_contract_probe", f"BLOCKED after {max_retries} attempts: HTTP {http_code} | {detail}")
             return {
                 "data_dir": data_dir,
                 "file_specs": file_specs,
@@ -312,6 +526,7 @@ def build_stress_test_graph(
 
         checks = state.get("success_checks") or infer_success_checks(http_code, body)
         expected = state.get("expected_status") or (str(http_code) if http_code in {200, 201} else "200")
+        _log(state, "phase0_contract_probe", f"Discovery succeeded HTTP {http_code} checks={len(checks)} data_dir={bool(data_dir)} files={len(file_specs)}")
         return {
             "data_dir": data_dir,
             "file_specs": file_specs,
@@ -329,8 +544,13 @@ def build_stress_test_graph(
             "history": [_history_entry("phase1_sanity_1x1", res, "تست سلامت (1×1)", t_start, t_end)]
         }
         if not passed:
+            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
+            codes = [str(c) for c in sorted(set(raw_codes))]
+            err_pct = (m.error_rate * 100.0) if m else 100.0
+            detail = f" ({err_pct:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + ")"
+            _log(state, "phase1_sanity_1x1", f"BLOCKED{detail}")
             updates["status"] = "BLOCKED"
-            updates["error_message"] = "Phase 1 (1x1) sanity test failed."
+            updates["error_message"] = f"Phase 1 (1x1) sanity test failed{detail}."
         return updates
 
     def phase2_light_concurrency_node(state: StressTestState) -> Dict[str, Any]:
@@ -340,11 +560,16 @@ def build_stress_test_graph(
         m = res.metrics
         passed = bool(m and m.total_requests >= 25 and m.error_rate == 0.0 and m.checks_failed == 0)
         updates: Dict[str, Any] = {
-            "history": [_history_entry("phase2_light_5x5", res, "تست همزمانی سبک (5×5)", t_start, t_end)]
+            "history": [_history_entry("phase2_light_5x5", res, "تست همزمانی سبک (۵ کاربر، هرکدام ۵ تکرار)", t_start, t_end)]
         }
         if not passed:
+            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
+            codes = [str(c) for c in sorted(set(raw_codes))]
+            err_pct = (m.error_rate * 100.0) if m else 100.0
+            detail = f" ({err_pct:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + ")"
+            _log(state, "phase2_light_5x5", f"BLOCKED{detail}")
             updates["status"] = "BLOCKED"
-            updates["error_message"] = "Phase 2 (5x5) light concurrency failed."
+            updates["error_message"] = f"Phase 2 (5 VUs × 5 iterations) light concurrency failed{detail}."
         return updates
 
     def phase3_smoke_node(state: StressTestState) -> Dict[str, Any]:
@@ -358,6 +583,7 @@ def build_stress_test_graph(
         p95 = m.p95_ms if m else 999999.0
         err = m.error_rate if m else 1.0
         path: Literal["A", "B"] = "B" if (p95 <= sla and err < 0.01) else "A"
+        _log(state, "phase3_smoke_3_5", f"Decision smoke_path={path} (p95={p95:.1f}ms, sla={sla:.1f}ms, err={err*100:.2f}%)")
         return {
             "smoke_p95_ms": p95,
             "smoke_error_rate": err,
@@ -392,6 +618,11 @@ def build_stress_test_graph(
         if cand_rpm <= 0 and res.metrics:
             cand_rpm = round(res.metrics.rpm * 0.85, 2)
         completed_all = stepped.completed_all_stages if stepped else (not res.aborted_early)
+        _log(
+            state,
+            "phase3_ramping_vus",
+            f"Stepped slice max_rpm={max_rpm:.2f} candidate_rpm={cand_rpm:.2f} completed_all={completed_all} steps={len(stepped.steps) if stepped else 0}",
+        )
 
         return {
             "stepped_result": asdict(stepped) if stepped else {},
@@ -473,6 +704,11 @@ def build_stress_test_graph(
         )
 
         next_cand = rate_rpm if passed else round(rate_rpm * 0.90, 2)
+        _log(
+            state,
+            f"phase4_sustained_a{attempt}",
+            f"Evaluated passed={passed} slope={slope_info} next_candidate_rpm={next_cand}",
+        )
         return {
             "phase4_attempts": attempt,
             "sustained_passed": passed,
@@ -521,6 +757,12 @@ def build_stress_test_graph(
         }
 
     def phase6_grafana_node(state: StressTestState) -> Dict[str, Any]:
+        if state.get("skip_grafana"):
+            return {
+                "grafana_notes": "تحلیل گرافانا طبق تنظیم آزمون غیرفعال شده است؛ ارزیابی صرفاً بر اساس داده‌های k6 انجام گردید.",
+                "grafana_resource_brief": "پایش گرافانا در این آزمون غیرفعال بود و تحلیل صرفاً مبتنی بر سنجه‌های کلاینت k6 است.",
+                "grafana_complete": True,
+            }
         if state.get("grafana_complete"):
             return {}
 
@@ -539,11 +781,18 @@ def build_stress_test_graph(
             provided = interrupt(
                 {
                     "phase": "phase6_grafana_validation",
-                    "question": "Provide Grafana screenshot paths (or grafana_images_by_test) and/or resource observations.",
+                    "question": "Provide Grafana screenshot paths (or grafana_images_by_test) and/or resource observations, or skip_grafana=True.",
                     "history_count": len(state.get("history") or []),
                 }
             )
             if isinstance(provided, dict):
+                if provided.get("skip_grafana"):
+                    return {
+                        "skip_grafana": True,
+                        "grafana_notes": "تحلیل گرافانا طبق درخواست کاربر رد شد؛ گزارش صرفاً بر اساس داده‌های k6 تدوین گردید.",
+                        "grafana_resource_brief": "پایش گرافانا بنا به درخواست کاربر غیرفعال شد (تحلیل صرفاً بر پایه داده‌های k6).",
+                        "grafana_complete": True,
+                    }
                 notes = str(provided.get("grafana_notes", "")).strip()
                 resource_brief = str(provided.get("grafana_resource_brief", "")).strip() or resource_brief
                 img_paths = list(provided.get("grafana_image_paths") or [])
@@ -600,14 +849,22 @@ def build_stress_test_graph(
 
         # Optional Vision analysis if screenshots provided and configured model supports vision
         if img_paths and supports_vision(role="analyst") and not notes:
+            infra_parts: List[str] = []
+            if state.get("active_workers"):
+                infra_parts.append(f"Active service workers: {state['active_workers']} per container.")
+            if state.get("infra_notes"):
+                infra_parts.append(f"Additional infrastructure context: {state['infra_notes']}.")
+            infra_hint = (" " + " ".join(infra_parts)) if infra_parts else ""
+
             content_parts: List[Any] = [
                 {
                     "type": "text",
                     "text": (
                         "Analyze these Grafana container screenshots concisely in Persian: "
-                        "1) CPU avg/peak (flag if >80%), 2) Load 1/5/15 vs allocated CPU cores, "
-                        "3) Cgroup/Process RAM peak & stability, Swap, 4) load balance across replicas & anomalies. "
-                        "Return 1 short paragraph; do NOT use backticks inside {+...+} or {-...-}."
+                        "1) CPU avg/peak (flag if >80%), 2) Load 1/5/15 vs allocated CPU cores and active workers, "
+                        "3) Cgroup/Process RAM peak & stability, Swap, 4) load balance across replicas & anomalies."
+                        + infra_hint
+                        + " Return 1 short paragraph; do NOT use backticks inside {+...+} or {-...-}."
                     ),
                 }
             ]
@@ -622,8 +879,10 @@ def build_stress_test_graph(
             try:
                 llm = get_llm(role="analyst")
                 notes = extract_text(llm.invoke([HumanMessage(content=content_parts)])).strip()
+                _log(state, "phase6_grafana", f"Vision analysis succeeded ({len(img_paths)} images)")
             except Exception as exc:
                 notes = f"تحلیل خودکار تصویر ناموفق بود ({exc})؛ نیازمند بررسی دستی."
+                _log(state, "phase6_grafana", f"Vision analysis FAILED: {exc}")
 
         return {
             "grafana_notes": notes or "داده‌های گرافانا دریافت و ثبت شد.",
@@ -781,16 +1040,24 @@ def build_stress_test_graph(
             test_runs=test_runs or None,
             precheck_runs=precheck_runs or None,
             sla_p95_ms=float(state.get("sla_p95_ms", 3000.0)),
+            skip_grafana=bool(state.get("skip_grafana", False)),
+            active_workers=state.get("active_workers"),
+            infra_notes=str(state.get("infra_notes") or ""),
+            status=str(state.get("status") or "COMPLETED"),
+            error_message=str(state.get("error_message") or ""),
         )
 
-        issue_iid = state.get("issue_iid", 0)
-        run_id = state.get("run_id", "manual_run")
-        preview_path = PROJECT_ROOT / "runs" / (f"issue_{issue_iid}" if issue_iid else run_id) / "final_report.md"
+        preview_path = _run_root(state) / "final_report.md"
         res = preview_and_verify_glfm(
             report_md,
             preview_path=preview_path,
             project_id=state.get("project_id"),
             verify_remote=bool(state.get("verify_gitlab_markdown", False)),
+        )
+        _log(
+            state,
+            "phase7_report",
+            f"Report saved={res['preview_path']} violations={len(res['violations'])} remote_ok={res.get('remote_render_ok')}",
         )
 
         return {

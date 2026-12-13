@@ -1,0 +1,968 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>پنل کنترل تست فشار ایجنتیک (k6 + LangGraph)</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --radius: 10px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Tahoma, "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .layout {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      min-height: 100vh;
+    }
+    aside {
+      background: var(--panel-2);
+      border-left: 1px solid var(--border);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    main {
+      padding: 24px 28px;
+      max-width: 1180px;
+      width: 100%;
+    }
+    h1, h2, h3 { margin: 0 0 10px; font-weight: 700; }
+    h1 { font-size: 1.2rem; }
+    h2 { font-size: 1.05rem; color: var(--accent); }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      margin-bottom: 18px;
+    }
+    .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .tag-req {
+      font-size: 0.7rem;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(239,68,68,.2);
+      color: #fca5a5;
+      font-weight: 700;
+    }
+    .tag-opt {
+      font-size: 0.7rem;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(148,163,184,.16);
+      color: var(--muted);
+    }
+    input, select, textarea {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 10px;
+      font-family: inherit;
+      font-size: 0.88rem;
+    }
+    textarea.ltr, input.ltr { direction: ltr; text-align: left; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .check-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; cursor: pointer; color: var(--text); }
+    .check-row input { width: auto; }
+    details.advanced-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin: 12px 0;
+    }
+    details.advanced-box summary {
+      cursor: pointer;
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 0.88rem;
+      list-style: none;
+    }
+    details.advanced-box[open] summary { margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .preset-banner {
+      background: rgba(56,189,248,.08);
+      border: 1px dashed rgba(56,189,248,.4);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+    }
+    .progress-wrap {
+      width: 100%;
+      height: 8px;
+      background: var(--panel);
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 6px 0;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width .25s ease;
+    }
+    .pre-step {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.76rem;
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(51,65,85,.5);
+    }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      border: none;
+      border-radius: 7px;
+      padding: 9px 15px;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 0.88rem;
+    }
+    button.secondary { background: #334155; color: var(--text); }
+    button.success { background: var(--green); color: #052e16; }
+    button.danger { background: var(--red); color: #fff; }
+    button.amber { background: var(--amber); color: #451a03; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .run-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: border-color .15s;
+    }
+    .run-item:hover, .run-item.active { border-color: var(--accent); }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 700;
+    }
+    .b-run { background: rgba(56,189,248,.18); color: var(--accent); }
+    .b-ok { background: rgba(34,197,94,.18); color: var(--green); }
+    .b-warn { background: rgba(245,158,11,.2); color: var(--amber); }
+    .b-err { background: rgba(239,68,68,.2); color: var(--red); }
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 6px;
+      margin: 12px 0;
+    }
+    .step-pill {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px;
+      text-align: center;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .step-pill.done { border-color: var(--green); color: var(--green); }
+    .step-pill.active { border-color: var(--accent); color: var(--accent); background: rgba(56,189,248,.1); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; margin-top: 8px; }
+    th, td { border-bottom: 1px solid var(--border); padding: 8px 6px; text-align: right; }
+    th { color: var(--muted); font-weight: 600; }
+    pre {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      direction: ltr;
+      text-align: left;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      max-height: 340px;
+    }
+    .hidden { display: none; }
+    .flex-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+    @media (max-width: 900px) {
+      .layout { grid-template-columns: 1fr; }
+      .stepper { grid-template-columns: repeat(4, 1fr); }
+    }
+  </style>
+</head>
+<body>
+<div class="layout">
+  <aside>
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h1>تست فشار ایجنتیک</h1>
+      <button onclick="showNewForm()" style="padding:6px 10px;font-size:0.8rem;">+ آزمون جدید</button>
+    </div>
+    <div id="healthBox" style="font-size:0.78rem;color:var(--muted);">در حال بررسی وضعیت سرور...</div>
+
+    <div>
+      <button id="preflightBtn" class="secondary" onclick="runPreflight()" style="width:100%;padding:7px 10px;font-size:0.8rem;">
+        چک پیش‌اجرا (VM / GitLab / LLM)
+      </button>
+      <div id="preflightPanel" class="hidden" style="margin-top:8px;background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+        <div id="preflightStatusTxt" style="font-size:0.76rem;color:var(--accent);">آماده‌سازی...</div>
+        <div class="progress-wrap"><div id="preflightBar" class="progress-fill"></div></div>
+        <div id="preflightSteps"></div>
+      </div>
+    </div>
+
+    <div style="font-size:0.82rem;color:var(--muted);margin-top:4px;">تاریخچه و اجراهای فعال</div>
+    <div id="runsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+  </aside>
+
+  <main>
+    <section id="newRunSection" class="card">
+      <h2>شروع آزمون جدید (k6 + LangGraph)</h2>
+
+      <div class="preset-banner">
+        <label style="color:var(--accent);margin-bottom:6px;">
+          منوی مقادیر پیشنهادی / سناریوی آماده
+          <span class="tag-opt">اختیاری</span>
+        </label>
+        <select id="f_preset" onchange="applyPreset()">
+          <option value="standard">استاندارد پیشنهادی (VM، نرخ هدف 200 RPM، SLA زیر 3s، تایید مرحله‌ای فعال)</option>
+          <option value="heavy_ai">سرویس پردازشی/ویدیویی سنگین (VM، نرخ هدف 300 RPM، SLA زیر 3s، Breakpoint 30s)</option>
+          <option value="fast_api">سرویس سبک/سریع (VM، نرخ هدف 300 RPM، SLA زیر 2s، تایید خودکار)</option>
+          <option value="local_nog">تست سریع روی سیستم خودم بدون گرافانا (Local Mode + Skip Grafana)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>نام سرویس <span class="tag-req">ضروری</span></label>
+          <input id="f_service" list="dl_services" placeholder="مثلاً lipReading یا speechRecognition" />
+          <datalist id="dl_services">
+            <option value="lipReading">
+            <option value="speechRecognition">
+            <option value="faceVerification">
+            <option value="gestureRecognition">
+            <option value="signatureRecognition">
+          </datalist>
+        </div>
+        <div>
+          <label>محیط اجرای تست (Runner) <span class="tag-req">ضروری</span></label>
+          <select id="f_mode" onchange="toggleModeFields();updateSummaryLabel();">
+            <option value="vm" selected>ماشین مجازی تستر (VM — پیش‌فرض)</option>
+            <option value="local">سیستم محلی خودم (Local — بدون VM)</option>
+          </select>
+        </div>
+        <div id="vmMediaBox">
+          <label>مسیر فایل‌های تست روی VM <span class="tag-opt">اختیاری</span></label>
+          <input id="f_remote_media" class="ltr" list="dl_remote_media" placeholder="~/agentic_data/..." />
+          <datalist id="dl_remote_media">
+            <option value="~/k6_faceVerification_cando/data/random_speaking_videos">
+            <option value="~/k6_faceVerification_cando/data/random_manner_videos">
+            <option value="~/k6_faceVerification_cando/data/random_gesture_videos">
+          </datalist>
+        </div>
+        <div id="localMediaBox" class="hidden">
+          <label>مسیر پوشه فایل‌های تست محلی <span class="tag-opt">اختیاری</span></label>
+          <input id="f_local_media" class="ltr" placeholder="/path/to/local/videos" />
+        </div>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label>دستور cURL نمونه <span class="tag-req">ضروری</span></label>
+        <textarea id="f_curl" rows="4" class="ltr" placeholder="curl --location 'http://...' --form 'video=@&quot;sample.mp4&quot;'"></textarea>
+      </div>
+
+      <div style="margin-bottom:12px;">
+        <label>
+          اطلاعات و نکات تکمیلی (خوانده‌شده توسط ایجنت)
+          <span class="tag-opt">اختیاری</span>
+        </label>
+        <textarea id="f_extra_context" rows="3" placeholder="هر اطلاعات خارج از گرافانا یا تنظیم خاص را اینجا بنویسید؛ مثلاً: «تعداد ورکرهای فعال ۴ تاست»، «گرافانا ندارد / بدون گرافانا»، «تایم اوت ۹۰ ثانیه»، یا «توضیح درباره تغییر زیرساخت». ایجنت خودش موارد لازم را از این متن استخراج و در تست و تحلیل اعمال می‌کند."></textarea>
+      </div>
+
+      <details class="advanced-box" id="advDetails">
+        <summary id="advSummary">تنظیمات پیشرفته، معیارهای SLA و اتصال گیت‌لب (اختیاری — پیش‌فرض: 200 RPM | SLA &lt; 3s | تایید مرحله‌ای روشن)</summary>
+
+        <div class="row">
+          <div>
+            <label>بستر معماری <span class="tag-opt">اختیاری</span></label>
+            <select id="f_arch">
+              <option value="کندویی غیر رمزنگاری‌شده">کندویی غیر رمزنگاری‌شده (Cando Unencrypted)</option>
+              <option value="کندویی رمزنگاری‌شده">کندویی رمزنگاری‌شده (Cando Encrypted)</option>
+              <option value="بک مشترک (Cerebro)">بک مشترک (Cerebro)</option>
+              <option value="کانتینری مستقل">کانتینری مستقل</option>
+            </select>
+          </div>
+          <div>
+            <label>شناسه یکتای اجرا (thread_id) <span class="tag-opt">اختیاری</span></label>
+            <input id="f_thread" class="ltr" placeholder="خالی = ساخت خودکار" />
+          </div>
+          <div>
+            <label>IP نگاشت DNS داخلی <span class="tag-opt">اختیاری</span></label>
+            <input id="f_resolve_ip" class="ltr" placeholder="خالی = خواندن از .env" />
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>نرخ هدف (Target RPM) <span class="tag-opt">اختیاری</span></label>
+            <input id="f_target_rpm" type="number" list="dl_rpm" value="200" onchange="updateSummaryLabel()" />
+            <datalist id="dl_rpm">
+              <option value="100"><option value="200"><option value="300"><option value="500">
+            </datalist>
+          </div>
+          <div>
+            <label>حد مجاز تاخیر SLA (p95 ms) <span class="tag-opt">اختیاری</span></label>
+            <input id="f_sla_p95" type="number" list="dl_sla" value="3000" onchange="updateSummaryLabel()" />
+            <datalist id="dl_sla">
+              <option value="1500"><option value="2000"><option value="3000"><option value="5000">
+            </datalist>
+          </div>
+          <div>
+            <label>نقطه شکست اضطراری (ms) <span class="tag-opt">اختیاری</span></label>
+            <input id="f_break_p95" type="number" list="dl_bp" value="30000" />
+            <datalist id="dl_bp">
+              <option value="20000"><option value="30000"><option value="60000">
+            </datalist>
+          </div>
+          <div>
+            <label>وقفه خنک‌سازی (sec) <span class="tag-opt">اختیاری</span></label>
+            <input id="f_cooldown" type="number" list="dl_cd" value="45" />
+            <datalist id="dl_cd">
+              <option value="0"><option value="30"><option value="45"><option value="60">
+            </datalist>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>شماره ایشو گیت‌لب <span class="tag-opt">اختیاری</span></label>
+            <input id="f_issue" type="number" value="0" />
+          </div>
+          <div>
+            <label>مسیر پروژه گیت‌لب <span class="tag-opt">اختیاری</span></label>
+            <input id="f_project" class="ltr" placeholder="group/subgroup/project" />
+          </div>
+          <div>
+            <label>لینک کامنت مقایسه قبلی <span class="tag-opt">اختیاری</span></label>
+            <input id="f_prev_url" class="ltr" placeholder="https://...#note_123" />
+          </div>
+          <div>
+            <label>نرخ قبلی (RPM) <span class="tag-opt">اختیاری</span></label>
+            <input id="f_prev_rpm" type="number" step="0.1" placeholder="مثلاً 78.3" />
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:20px;margin-top:6px;">
+          <label class="check-row"><input id="f_approval" type="checkbox" checked onchange="updateSummaryLabel()" /> تایید دستی قبل از هر سناریوی سنگین (HITL)</label>
+          <label class="check-row"><input id="f_skip_grafana" type="checkbox" onchange="updateSummaryLabel()" /> عدم نیاز به تحلیل گرافانا (فقط داده‌های k6)</label>
+          <label class="check-row"><input id="f_upload_gl" type="checkbox" /> آپلود خودکار نمودارهای گرافانا در گیت‌لب</label>
+          <label class="check-row"><input id="f_verify_gl" type="checkbox" /> اعتبارسنجی رندر نهایی با API گیت‌لب</label>
+        </div>
+      </details>
+
+      <div class="flex-actions">
+        <button onclick="startNewRun()">شروع تست فشار</button>
+        <span id="startStatus" style="font-size:0.85rem;color:var(--amber);align-self:center;"></span>
+      </div>
+    </section>
+
+    <section id="runDetailSection" class="hidden">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <div>
+            <h2 id="d_title">جزئیات اجرا</h2>
+            <div id="d_meta" style="font-size:0.83rem;color:var(--muted);"></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span id="d_status_badge" class="badge b-run">RUNNING</span>
+            <button class="secondary" onclick="refreshCurrent()">بروزرسانی</button>
+          </div>
+        </div>
+        <div class="stepper" id="d_stepper"></div>
+        <div id="d_vm_info" style="font-size:0.82rem;color:var(--muted);"></div>
+        <div id="d_error_box" class="hidden" style="margin-top:10px;padding:10px;border-radius:7px;background:rgba(239,68,68,.15);color:#fca5a5;font-size:0.84rem;"></div>
+        <div id="blockedReportActions" class="hidden" style="margin-top:10px;">
+          <button class="amber" onclick="buildFailureReport()">تولید پیش‌نویس گزارش GLFM برای این توقف</button>
+        </div>
+        <div id="staleResumeActions" class="hidden" style="margin-top:10px;">
+          <span style="font-size:0.82rem;color:var(--amber);margin-left:8px;">این اجرا نیمه‌کاره متوقف شده و ورکر زنده روی آن فعال نیست.</span>
+          <button onclick="sendResume(null)">ادامه از گره متوقف‌شده</button>
+        </div>
+      </div>
+
+      <div id="interruptCard" class="card hidden" style="border-color:var(--amber);">
+        <h2 style="color:var(--amber);">منتظر تصمیم یا ورودی شما (Interrupt)</h2>
+        <div id="interruptBody"></div>
+      </div>
+
+      <div class="card">
+        <h2>تاریخچه و نتایج آزمون‌ها</h2>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>مرحله</th>
+                <th>زمان شروع و پایان</th>
+                <th>کل درخواست</th>
+                <th>خطا</th>
+                <th>توان (RPM / req/s)</th>
+                <th>میانگین (avg)</th>
+                <th>صدک ۹۵ (p95)</th>
+                <th>sending / waiting</th>
+                <th>ترمینال</th>
+              </tr>
+            </thead>
+            <tbody id="d_history_body"></tbody>
+          </table>
+        </div>
+        <div id="consoleViewer" class="hidden" style="margin-top:12px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span id="consoleTitle" style="font-size:0.85rem;color:var(--accent);">خروجی ترمینال</span>
+            <button class="secondary" onclick="document.getElementById('consoleViewer').classList.add('hidden')" style="padding:4px 10px;font-size:0.78rem;">بستن</button>
+          </div>
+          <pre id="consoleContent"></pre>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <h2 style="margin:0;">کنسول لاگ اجرا و خطایابی (debug.log)</h2>
+            <span id="liveLogIndicator" class="hidden" style="color:var(--green);font-size:0.78rem;">● در حال دریافت لاگ زنده</span>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="secondary" onclick="refreshLogs()" style="padding:4px 10px;font-size:0.78rem;">بروزرسانی لاگ</button>
+            <button onclick="copyDebugLogs()" style="padding:4px 10px;font-size:0.78rem;">کپی لاگ برای ایجنت</button>
+          </div>
+        </div>
+        <pre id="d_debug_logs" style="max-height:220px;font-size:0.76rem;margin:0;"></pre>
+      </div>
+
+      <div id="reportCard" class="card hidden">
+        <h2>پیش‌نویس گزارش نهایی (GLFM)</h2>
+        <div id="d_glfm_status" style="font-size:0.82rem;margin-bottom:8px;"></div>
+        <pre id="d_report_md" style="max-height:460px;direction:rtl;text-align:right;white-space:pre-wrap;font-family:inherit;"></pre>
+        <div class="flex-actions">
+          <button onclick="copyReport()">کپی متن گزارش</button>
+          <button class="success" onclick="publishReport()">انتشار مستقیم در ایشوی گیت‌لب</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+let currentThreadId = null;
+let currentSnapshot = null;
+let pollTimer = null;
+
+function applyPreset() {
+  const p = document.getElementById("f_preset").value;
+  if (p === "standard") {
+    document.getElementById("f_mode").value = "vm";
+    document.getElementById("f_target_rpm").value = 200;
+    document.getElementById("f_sla_p95").value = 3000;
+    document.getElementById("f_break_p95").value = 30000;
+    document.getElementById("f_cooldown").value = 45;
+    document.getElementById("f_approval").checked = true;
+    document.getElementById("f_skip_grafana").checked = false;
+  } else if (p === "heavy_ai") {
+    document.getElementById("f_mode").value = "vm";
+    document.getElementById("f_target_rpm").value = 300;
+    document.getElementById("f_sla_p95").value = 3000;
+    document.getElementById("f_break_p95").value = 30000;
+    document.getElementById("f_cooldown").value = 45;
+    document.getElementById("f_approval").checked = true;
+    document.getElementById("f_skip_grafana").checked = false;
+  } else if (p === "fast_api") {
+    document.getElementById("f_mode").value = "vm";
+    document.getElementById("f_target_rpm").value = 300;
+    document.getElementById("f_sla_p95").value = 2000;
+    document.getElementById("f_break_p95").value = 20000;
+    document.getElementById("f_cooldown").value = 30;
+    document.getElementById("f_approval").checked = false;
+    document.getElementById("f_skip_grafana").checked = false;
+  } else if (p === "local_nog") {
+    document.getElementById("f_mode").value = "local";
+    document.getElementById("f_target_rpm").value = 100;
+    document.getElementById("f_sla_p95").value = 3000;
+    document.getElementById("f_break_p95").value = 30000;
+    document.getElementById("f_cooldown").value = 15;
+    document.getElementById("f_approval").checked = false;
+    document.getElementById("f_skip_grafana").checked = true;
+  }
+  toggleModeFields();
+  updateSummaryLabel();
+}
+
+function updateSummaryLabel() {
+  const rpm = document.getElementById("f_target_rpm").value || 200;
+  const slaSec = (Number(document.getElementById("f_sla_p95").value || 3000) / 1000).toFixed(1);
+  const hitl = document.getElementById("f_approval").checked ? "تایید مرحله‌ای روشن" : "اجرای خودکار";
+  const graf = document.getElementById("f_skip_grafana").checked ? "بدون گرافانا" : "با گرافانا";
+  document.getElementById("advSummary").textContent =
+    `تنظیمات پیشرفته و اتصال گیت‌لب (اختیاری — فعلی: هدف ${rpm} RPM | SLA < ${slaSec}s | ${hitl} | ${graf})`;
+}
+
+function toggleModeFields() {
+  const mode = document.getElementById("f_mode").value;
+  document.getElementById("vmMediaBox").classList.toggle("hidden", mode === "local");
+  document.getElementById("localMediaBox").classList.toggle("hidden", mode !== "local");
+}
+
+function showNewForm() {
+  currentThreadId = null;
+  document.getElementById("newRunSection").classList.remove("hidden");
+  document.getElementById("runDetailSection").classList.add("hidden");
+}
+
+async function fetchHealth() {
+  try {
+    const res = await fetch("/api/health");
+    const d = await res.json();
+    document.getElementById("healthBox").textContent =
+      `k6 محلی: ${d.local_k6_installed ? "نصب‌شده" : "نیافت"} | قفل اجرا: ${d.active_thread_id || "آزاد"}`;
+  } catch (e) {
+    document.getElementById("healthBox").textContent = "خطا در ارتباط با سرور";
+  }
+}
+
+async function runPreflight() {
+  const btn = document.getElementById("preflightBtn");
+  const panel = document.getElementById("preflightPanel");
+  const statusEl = document.getElementById("preflightStatusTxt");
+  const bar = document.getElementById("preflightBar");
+  const stepsEl = document.getElementById("preflightSteps");
+
+  btn.disabled = true;
+  panel.classList.remove("hidden");
+  stepsEl.innerHTML = "";
+  bar.style.width = "5%";
+
+  const checks = [
+    { key: "local_k6", title: "بررسی k6 محلی", waitMsg: "در حال بررسی نصب بودن k6 روی سیستم محلی..." },
+    { key: "vm_ssh", title: "اتصال SSH ماشین تستر", waitMsg: "در حال اتصال به VM و بررسی k6 / قفل همزمانی..." },
+    { key: "gitlab", title: "اتصال API گیت‌لب", waitMsg: "در حال اعتبارسنجی توکن گیت‌لب..." },
+    { key: "llm", title: "تنظیمات مدل تحلیل‌گر", waitMsg: "در حال بررسی پیکربندی مدل LLM / Vision..." },
+  ];
+
+  for (let i = 0; i < checks.length; i++) {
+    const c = checks[i];
+    statusEl.textContent = `(${i + 1}/${checks.length}) ${c.waitMsg}`;
+    try {
+      const res = await fetch(`/api/preflight?step=${c.key}`);
+      const d = await res.json();
+      const badge = d.ok
+        ? `<span style="color:var(--green)">✓ آماده</span>`
+        : `<span style="color:var(--red)">✗ خطا</span>`;
+      const det = (d.detail || "").slice(0, 48);
+      stepsEl.innerHTML += `<div class="pre-step"><span>${c.title}</span><span>${badge}</span></div><div style="font-size:0.7rem;color:var(--muted);direction:ltr;text-align:left;margin-bottom:3px;">${det}</div>`;
+    } catch (e) {
+      stepsEl.innerHTML += `<div class="pre-step"><span>${c.title}</span><span style="color:var(--red)">✗ خطا</span></div>`;
+    }
+    bar.style.width = `${Math.round(((i + 1) / checks.length) * 100)}%`;
+  }
+  statusEl.textContent = "بررسی پیش‌اجرا تکمیل شد.";
+  btn.disabled = false;
+}
+
+async function refreshLogs() {
+  if (!currentThreadId) return;
+  try {
+    const res = await fetch(`/api/runs/${currentThreadId}/logs`);
+    if (res.ok) {
+      const d = await res.json();
+      const el = document.getElementById("d_debug_logs");
+      el.textContent = d.logs || "";
+      if (currentSnapshot?.is_working) {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  } catch (e) {}
+}
+
+function copyDebugLogs() {
+  const txt = document.getElementById("d_debug_logs").textContent || "";
+  if (!txt) return;
+  navigator.clipboard.writeText(txt);
+  alert("لاگ‌های خطایابی کپی شدند.");
+}
+
+async function fetchRuns() {
+  const res = await fetch("/api/runs");
+  const data = await res.json();
+  const box = document.getElementById("runsList");
+  box.innerHTML = "";
+  for (const r of data.runs || []) {
+    const div = document.createElement("div");
+    div.className = "run-item" + (r.thread_id === currentThreadId ? " active" : "");
+    let bCls = "b-run";
+    let bTxt = r.status;
+    if (r.is_working) { bCls = "b-run"; bTxt = "در حال اجرای زنده..."; }
+    else if (r.status === "COMPLETED") { bCls = "b-ok"; bTxt = "COMPLETED"; }
+    else if (r.status === "BLOCKED" || r.status === "FAILED") { bCls = "b-err"; bTxt = r.status; }
+    else if (r.has_interrupt) { bCls = "b-warn"; bTxt = "منتظر تایید"; }
+    else if (r.status === "RUNNING") { bCls = "b-warn"; bTxt = "ناتمام / متوقف‌شده"; }
+    const nodeInfo = r.active_node ? `گره فعال: ${r.active_node}` : `مرحله: ${r.current_phase}`;
+    div.innerHTML = `
+      <div style="display:flex;justify-content:space-between;gap:6px;">
+        <strong>${r.service_name || r.thread_id}</strong>
+        <span class="badge ${bCls}">${bTxt}</span>
+      </div>
+      <div style="font-size:0.75rem;color:var(--muted);margin-top:3px;">
+        ${r.thread_id} | ${r.execution_mode.toUpperCase()} | ${nodeInfo}
+      </div>
+    `;
+    div.onclick = () => selectRun(r.thread_id);
+    box.appendChild(div);
+  }
+}
+
+async function startNewRun() {
+  const errEl = document.getElementById("startStatus");
+  errEl.textContent = "";
+  const service = document.getElementById("f_service").value.trim();
+  const curlCmd = document.getElementById("f_curl").value.trim();
+  if (!service || !curlCmd) {
+    errEl.textContent = "لطفاً فیلدهای ضروری (نام سرویس و دستور cURL) را وارد کنید.";
+    return;
+  }
+  const prevRpmVal = document.getElementById("f_prev_rpm").value.trim();
+  const extraCtx = document.getElementById("f_extra_context").value.trim();
+  const payload = {
+    thread_id: document.getElementById("f_thread").value.trim() || null,
+    service_name: service,
+    architecture_flavor: document.getElementById("f_arch").value,
+    curl_command: curlCmd,
+    execution_mode: document.getElementById("f_mode").value,
+    remote_media_dir: document.getElementById("f_remote_media").value.trim(),
+    local_media_dir: document.getElementById("f_local_media").value.trim(),
+    resolve_ip: document.getElementById("f_resolve_ip").value.trim(),
+    target_rpm: Number(document.getElementById("f_target_rpm").value || 200),
+    phase5_gate_rpm: Number(document.getElementById("f_target_rpm").value || 200),
+    sla_p95_ms: Number(document.getElementById("f_sla_p95").value || 3000),
+    breakpoint_p95_ms: Number(document.getElementById("f_break_p95").value || 30000),
+    cool_down_sec: Number(document.getElementById("f_cooldown").value || 45),
+    issue_iid: Number(document.getElementById("f_issue").value || 0),
+    project_id: document.getElementById("f_project").value.trim(),
+    previous_note_url: document.getElementById("f_prev_url").value.trim(),
+    previous_rpm: prevRpmVal ? Number(prevRpmVal) : null,
+    interactive_approval: document.getElementById("f_approval").checked,
+    skip_grafana: document.getElementById("f_skip_grafana").checked,
+    upload_grafana_to_gitlab: document.getElementById("f_upload_gl").checked,
+    verify_gitlab_markdown: document.getElementById("f_verify_gl").checked,
+    infra_notes: extraCtx,
+    extra_context: extraCtx,
+  };
+
+  const res = await fetch("/api/runs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    errEl.textContent = data.detail || "خطا در شروع آزمون";
+    return;
+  }
+  await fetchRuns();
+  selectRun(data.thread_id);
+}
+
+async function selectRun(tid) {
+  currentThreadId = tid;
+  document.getElementById("newRunSection").classList.add("hidden");
+  document.getElementById("runDetailSection").classList.remove("hidden");
+  await refreshCurrent();
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(() => {
+    if (currentThreadId) refreshCurrent();
+    fetchRuns();
+    fetchHealth();
+  }, 2000);
+}
+
+function fmtMs(ms) {
+  if (ms === undefined || ms === null) return "-";
+  return ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : ms.toFixed(1) + "ms";
+}
+
+function renderStepper(s) {
+  const stages = [
+    { key: "phase0", label: "فاز ۰: کشف و اتصال" },
+    { key: "phase1", label: "فاز ۱: سلامت ۱×۱" },
+    { key: "phase2", label: "فاز ۲: ۵ کاربر × ۵ تکرار" },
+    { key: "phase3", label: "فاز ۳: اسموک و پله‌ای" },
+    { key: "phase4", label: "فاز ۴: پایداری ۱۰م" },
+    { key: "phase5", label: "فاز ۵: ترافیک طبیعی" },
+    { key: "phase6", label: "فاز ۶: گرافانا" },
+    { key: "phase7", label: "فاز ۷: گزارش نهایی" },
+  ];
+  const donePhases = new Set((s.history || []).map(h => (h.phase || "").slice(0, 6)));
+  if (s.status === "COMPLETED") { donePhases.add("phase6"); donePhases.add("phase7"); }
+  const rawNode = s.active_node || s.current_phase || "";
+  const activeKey = rawNode.startsWith("vm_") ? "phase0" : rawNode.slice(0, 6);
+  const el = document.getElementById("d_stepper");
+  el.innerHTML = stages.map(st => {
+    let cls = "step-pill";
+    if (donePhases.has(st.key)) cls += " done";
+    else if (activeKey === st.key) cls += " active";
+    return `<div class="${cls}">${st.label}</div>`;
+  }).join("");
+}
+
+function renderInterrupt(s) {
+  const card = document.getElementById("interruptCard");
+  const body = document.getElementById("interruptBody");
+  if (!s.interrupts || s.interrupts.length === 0 || s.is_working) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  const intr = s.interrupts[0];
+  if (intr.action === "approve_step") {
+    body.innerHTML = `
+      <p>آیا مرحله <strong>${intr.step}</strong> اجرا شود؟</p>
+      <pre>${JSON.stringify(intr.params || {}, null, 2)}</pre>
+      <div class="flex-actions">
+        <button class="success" onclick='sendResume({approved: true})'>تایید و اجرا</button>
+        <button class="danger" onclick='sendResume({approved: false})'>لغو آزمون</button>
+      </div>
+    `;
+  } else if (intr.action === "provide_local_context" || intr.phase === "vm_connectivity" || intr.phase === "local_connectivity") {
+    body.innerHTML = `
+      <p>${intr.question || intr.reason || "نیاز به تکمیل اطلاعات محیط اجرا دارید:"}</p>
+      <div class="row">
+        <div>
+          <label>مسیر پوشه فایل‌های تست محلی (local_media_dir)</label>
+          <input id="intr_media_dir" class="ltr" placeholder="/path/to/videos" />
+        </div>
+        <div>
+          <label>IP نگاشت DNS (resolve_ip اختیاری)</label>
+          <input id="intr_resolve_ip" class="ltr" />
+        </div>
+      </div>
+      <div class="flex-actions">
+        <button class="success" onclick="submitLocalContext()">ارسال و ادامه</button>
+        <button class="danger" onclick='sendResume({allow_local_fallback: false, approved: false})'>توقف</button>
+      </div>
+    `;
+  } else if (intr.phase === "phase6_grafana_validation") {
+    body.innerHTML = `
+      <p>اسکرین‌شات‌های گرافانا را برای هر تست آپلود کنید یا از این مرحله عبور نمایید:</p>
+      <div class="row">
+        <div>
+          <label>دسته‌بندی آزمون برای تصاویر فعلی</label>
+          <select id="g_bucket">
+            <option value="smoke">آزمون اسموک (smoke / 3-5)</option>
+            <option value="ramping">آزمون پله‌ای (step / ramping)</option>
+            <option value="sustained">آزمون پایداری ۱۰ دقیقه‌ای (stable / phase4)</option>
+            <option value="natural">ترافیک طبیعی (natural / phase5)</option>
+            <option value="general">عمومی</option>
+          </select>
+        </div>
+        <div>
+          <label>انتخاب تصاویر گرافانا (PNG/JPG)</label>
+          <input id="g_files" type="file" multiple accept="image/*" />
+        </div>
+      </div>
+      <div>
+        <label>توضیحات یا مشاهدات دستی منابع (اختیاری - در صورت خالی بودن Vision تحلیل می‌کند)</label>
+        <textarea id="g_notes" rows="2"></textarea>
+      </div>
+      <div class="flex-actions">
+        <button onclick="uploadGrafana(false)">افزودن فایل این دسته (بدون ادامه)</button>
+        <button class="success" onclick="uploadGrafana(true)">آپلود، تحلیل و تکمیل گزارش</button>
+        <button class="amber" onclick='sendResume({skip_grafana: true})'>عبور بدون گرافانا (Skip)</button>
+      </div>
+    `;
+  } else {
+    body.innerHTML = `<pre>${JSON.stringify(intr, null, 2)}</pre>`;
+  }
+}
+
+async function sendResume(payload) {
+  if (!currentThreadId) return;
+  await fetch(`/api/runs/${currentThreadId}/resume`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ payload }),
+  });
+  await refreshCurrent();
+}
+
+async function submitLocalContext() {
+  const dir = document.getElementById("intr_media_dir").value.trim();
+  const ip = document.getElementById("intr_resolve_ip").value.trim();
+  await sendResume({
+    allow_local_fallback: true,
+    approved: true,
+    local_media_dir: dir || undefined,
+    resolve_ip: ip || undefined,
+  });
+}
+
+async function uploadGrafana(autoResume) {
+  const files = document.getElementById("g_files").files;
+  const bucket = document.getElementById("g_bucket").value;
+  const notes = document.getElementById("g_notes").value.trim();
+  const fd = new FormData();
+  fd.append("bucket", bucket);
+  fd.append("notes", notes);
+  fd.append("auto_resume", autoResume ? "true" : "false");
+  for (const f of files) fd.append("files", f);
+  await fetch(`/api/runs/${currentThreadId}/grafana`, { method: "POST", body: fd });
+  await refreshCurrent();
+}
+
+function showConsole(idx) {
+  const h = (currentSnapshot.history || [])[idx];
+  if (!h) return;
+  document.getElementById("consoleTitle").textContent = `خروجی ترمینال: ${h.title || h.phase}`;
+  document.getElementById("consoleContent").textContent = h.console_tail || "(خروجی ثبت نشده است)";
+  document.getElementById("consoleViewer").classList.remove("hidden");
+}
+
+async function refreshCurrent() {
+  if (!currentThreadId) return;
+  const res = await fetch(`/api/runs/${currentThreadId}`);
+  if (!res.ok) return;
+  const s = await res.json();
+  currentSnapshot = s;
+
+  document.getElementById("d_title").textContent = `${s.service_name || s.thread_id} (${s.architecture_flavor || ""})`;
+  const workersTxt = s.active_workers ? ` | ورکرها (استخراج‌شده): ${s.active_workers}` : "";
+  const grafTxt = s.skip_grafana ? " | بدون گرافانا" : "";
+  const nodeTxt = s.active_node
+    ? ` | گره فعال: ${s.active_node}`
+    : (s.next_nodes?.length && s.status === "RUNNING" && !s.is_working ? ` | گره متوقف‌شده: ${s.next_nodes[0]}` : "");
+  document.getElementById("d_meta").textContent = `رشته: ${s.thread_id} | محیط: ${s.execution_mode.toUpperCase()}${workersTxt}${grafTxt}${nodeTxt}`;
+
+  const badge = document.getElementById("d_status_badge");
+  const isStalePaused = s.status === "RUNNING" && !s.is_working && !(s.interrupts?.length);
+  badge.textContent = s.is_working
+    ? "در حال اجرای زنده..."
+    : (s.interrupts?.length ? "منتظر تایید" : (isStalePaused ? "ناتمام / متوقف‌شده" : s.status));
+  badge.className = "badge " + (
+    s.status === "COMPLETED"
+      ? "b-ok"
+      : ((s.status === "BLOCKED" || s.status === "FAILED")
+          ? "b-err"
+          : ((s.interrupts?.length || isStalePaused) ? "b-warn" : "b-run"))
+  );
+  document.getElementById("liveLogIndicator").classList.toggle("hidden", !s.is_working);
+
+  document.getElementById("d_vm_info").textContent = `اتصال محیط اجرا: ${s.vm_status || "-"} ${s.vm_reason ? "(" + s.vm_reason + ")" : ""}` + (s.infra_notes ? ` | نکات تکمیلی: ${s.infra_notes}` : "");
+
+  const errBox = document.getElementById("d_error_box");
+  const blkActions = document.getElementById("blockedReportActions");
+  if (s.error_message) {
+    errBox.textContent = s.error_message;
+    errBox.classList.remove("hidden");
+  } else {
+    errBox.classList.add("hidden");
+  }
+  if (s.status === "BLOCKED" && !s.final_report_md && (s.history || []).length > 0) {
+    blkActions.classList.remove("hidden");
+  } else {
+    blkActions.classList.add("hidden");
+  }
+  const staleActions = document.getElementById("staleResumeActions");
+  if (isStalePaused && (s.next_nodes || []).length > 0) {
+    staleActions.classList.remove("hidden");
+  } else {
+    staleActions.classList.add("hidden");
+  }
+
+  renderStepper(s);
+  renderInterrupt(s);
+
+  const tbody = document.getElementById("d_history_body");
+  tbody.innerHTML = (s.history || []).map((h, i) => {
+    const m = h.metrics || {};
+    const timeTxt = h.started_at ? `${h.started_at} تا ${h.ended_at || ""}` : "-";
+    return `
+      <tr>
+        <td><strong>${h.title || h.phase}</strong></td>
+        <td style="direction:ltr;text-align:right;font-size:0.78rem;">${timeTxt}</td>
+        <td>${m.total_requests ?? "-"}</td>
+        <td>${m.error_rate !== undefined ? (m.error_rate * 100).toFixed(2) + "%" : "-"}</td>
+        <td>${m.rpm !== undefined ? m.rpm.toFixed(1) + " (" + m.rps.toFixed(2) + "/s)" : "-"}</td>
+        <td>${fmtMs(m.avg_ms)}</td>
+        <td>${fmtMs(m.p95_ms)}</td>
+        <td style="font-size:0.76rem;">${fmtMs(m.sending_avg_ms)} / ${fmtMs(m.waiting_avg_ms)}</td>
+        <td><button class="secondary" onclick="showConsole(${i})" style="padding:3px 8px;font-size:0.75rem;">مشاهده</button></td>
+      </tr>
+    `;
+  }).join("");
+
+  const rCard = document.getElementById("reportCard");
+  if (s.final_report_md) {
+    rCard.classList.remove("hidden");
+    document.getElementById("d_glfm_status").textContent =
+      `وضعیت قواعد GLFM: ${s.glfm_violations?.length ? "دارای خطا: " + s.glfm_violations.join(", ") : "کاملاً معتبر (0 violations)"}`;
+    document.getElementById("d_report_md").textContent = s.final_report_md;
+  } else {
+    rCard.classList.add("hidden");
+  }
+  await refreshLogs();
+}
+
+function copyReport() {
+  if (!currentSnapshot?.final_report_md) return;
+  navigator.clipboard.writeText(currentSnapshot.final_report_md);
+  alert("متن گزارش کپی شد.");
+}
+
+async function publishReport() {
+  if (!currentThreadId) return;
+  if (!confirm("آیا از انتشار این گزارش به‌عنوان کامنت در ایشوی گیت‌لب مطمئن هستید؟")) return;
+  const res = await fetch(`/api/runs/${currentThreadId}/publish_gitlab`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm_publish: true }),
+  });
+  const data = await res.json();
+  if (!res.ok) alert("خطا در ارسال: " + (data.detail || "نامشخص"));
+  else alert("گزارش با موفقیت منتشر شد! شناسه کامنت: " + data.note_id);
+}
+
+async function buildFailureReport() {
+  if (!currentThreadId) return;
+  const res = await fetch(`/api/runs/${currentThreadId}/build_failure_report`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    alert("خطا در تولید گزارش: " + (err.detail || "نامشخص"));
+    return;
+  }
+  await refreshCurrent();
+}
+
+fetchHealth();
+fetchRuns();
+updateSummaryLabel();
+setInterval(() => {
+  fetchRuns();
+  fetchHealth();
+}, 5000);
+</script>
+</body>
+</html>

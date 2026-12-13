@@ -331,40 +331,102 @@ def format_k6_terminal_from_summary(summary_path: Path, scenario_label: str = ""
     return "\n".join(lines)
 
 
+_PROGRESS_BAR_RE = re.compile(r"\[\s*\d+%\s*\]\s*\d+\s*VUs")
+_ITERS_PROGRESS_RE = re.compile(r"\b\d+/\d+\s+iters,\s+\d+\s+per\s+VU\b")
+_CONSOLE_MSG_RE = re.compile(r'msg="([^"]+)"')
+_ASCII_LOGO_PREFIXES = ("/\\", "/  \\", "/‾", "/ _", "| |/", "|   (")
+
+
 def extract_clean_k6_console(
     raw_log: str,
     summary_path: Optional[Path] = None,
     scenario_label: str = "",
 ) -> str:
-    """Strip ANSI codes/SSH banners/progress ticks and extract clean k6 summary terminal output."""
+    """Strip ANSI codes, SSH banners, and live progress ticks; keep start timestamp, scenarios, and final summary."""
     cleaned = _ANSI_RE.sub("", raw_log or "")
-    lines: List[str] = []
+    raw_lines: List[str] = []
     for raw_line in cleaned.splitlines():
-        # Handle carriage-return progress overwrites by keeping only the final segment
         seg = raw_line.rsplit("\r", 1)[-1].rstrip()
         if not seg.strip():
-            lines.append("")
+            raw_lines.append("")
             continue
-        if "This is a private server" in seg or "All connections are monitored" in seg or "Disconnect IMMEDIATELY" in seg:
+        stripped = seg.strip()
+        if "This is a private server" in stripped or "All connections are monitored" in stripped or "Disconnect IMMEDIATELY" in stripped:
             continue
-        if set(seg.strip()) <= {"#"} and len(seg.strip()) >= 10:
+        if set(stripped) <= {"#"} and len(stripped) >= 10:
             continue
-        if seg.strip().startswith("running (") and "complete" in seg:
+        if stripped.startswith(_ASCII_LOGO_PREFIXES) or "Grafana" in stripped and "/‾‾/" in stripped:
             continue
-        lines.append(seg)
+        if stripped.startswith("running ("):
+            continue
+        if _PROGRESS_BAR_RE.search(stripped) or _ITERS_PROGRESS_RE.search(stripped):
+            continue
+        raw_lines.append(seg)
 
-    # Prefer starting from k6 summary block ("scenarios:" or "TOTAL RESULTS") if present
-    joined_lines = lines
-    for marker_idx, ln in enumerate(joined_lines):
-        if "scenarios:" in ln or "█ TOTAL RESULTS" in ln or "execution:" in ln:
-            candidate = "\n".join(joined_lines[marker_idx:]).strip()
+    started_line = ""
+    scenario_lines: List[str] = []
+    in_scenarios = False
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if "load test started:" in stripped and not started_line:
+            m_msg = _CONSOLE_MSG_RE.search(stripped)
+            started_line = (m_msg.group(1) if m_msg else stripped).strip()
+        if stripped.startswith("scenarios:"):
+            in_scenarios = True
+            scenario_lines.append(ln)
+            continue
+        if in_scenarios:
+            if not stripped or stripped.startswith(("time=", "█")):
+                in_scenarios = False
+            else:
+                scenario_lines.append(ln)
+
+    # Prefer final summary section ("█ THRESHOLDS" or "█ TOTAL RESULTS") without intermediate console logs
+    body_start: Optional[int] = None
+    for idx, ln in enumerate(raw_lines):
+        s = ln.strip()
+        if "█ THRESHOLDS" in s:
+            body_start = idx
+            break
+        if "█ TOTAL RESULTS" in s and body_start is None:
+            body_start = idx
+
+    if body_start is not None:
+        summary_body = [
+            ln
+            for ln in raw_lines[body_start:]
+            if not (ln.strip().startswith("time=") and "level=info" in ln)
+        ]
+        candidate_parts: List[str] = []
+        if started_line:
+            candidate_parts.append(started_line)
+        if scenario_lines:
+            candidate_parts.extend(scenario_lines)
+        if candidate_parts:
+            candidate_parts.append("")
+        candidate_parts.extend(summary_body)
+        candidate = "\n".join(candidate_parts).strip()
+        if "http_reqs" in candidate or "checks_total" in candidate:
+            return candidate
+
+    # Fallback when raw text already starts cleanly at scenarios: with http_reqs (e.g. unit fixtures)
+    for idx, ln in enumerate(raw_lines):
+        if "scenarios:" in ln:
+            filtered = [
+                x
+                for x in raw_lines[idx:]
+                if not (x.strip().startswith("time=") and "level=info" in x)
+                and not x.strip().startswith(("execution:", "script:", "output:"))
+            ]
+            candidate = "\n".join(([started_line] if started_line else []) + filtered).strip()
             if "http_reqs" in candidate or "checks_total" in candidate:
                 return candidate
 
     if summary_path and summary_path.exists():
-        return format_k6_terminal_from_summary(summary_path, scenario_label=scenario_label)
+        hdr = f"{started_line}\n" if started_line else ""
+        return hdr + format_k6_terminal_from_summary(summary_path, scenario_label=scenario_label)
 
-    return "\n".join(joined_lines).strip()
+    return "\n".join(raw_lines).strip()
 
 
 def _read_csv_points(csv_path: Path) -> tuple[Optional[float], Optional[float], List[tuple[float, float]], List[tuple[float, float]]]:

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
 
@@ -75,6 +78,7 @@ class K6RunResult:
     console_tail: str = ""
     started_at: str = ""
     ended_at: str = ""
+    failed_http_codes: List[int] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -138,6 +142,162 @@ def mask_sensitive_text(text: str, secrets: Optional[List[str]] = None) -> str:
     return masked
 
 
+def _parse_kv_stdout(raw_stdout: str) -> Dict[str, str]:
+    kv: Dict[str, str] = {}
+    for line in raw_stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
+def _evaluate_http_probe(
+    run_shell_fn,
+    target_url: str,
+    target_host: str,
+    target_port: int,
+    effective_resolve_ip: str,
+    k6_ver: str,
+    has_gzip: bool,
+    free_disk: int,
+    free_mem: int,
+    env_label: str,
+) -> VMConnectivityResult:
+    """Shared HTTP/DNS/502 reachability check used for both VM and local execution modes."""
+
+    def _probe_curl(use_resolve: bool) -> tuple[int, Optional[int], str]:
+        resolve_flag = (
+            f"--resolve {shlex.quote(f'{target_host}:{target_port}:{effective_resolve_ip}')}"
+            if use_resolve
+            else ""
+        )
+        cmd = (
+            f"curl -sS -k --noproxy '*' -o /dev/null -w '%{{http_code}}' --connect-timeout 5 -m 15 "
+            f"{resolve_flag} {shlex.quote(target_url)}"
+        )
+        res = run_shell_fn(cmd, 25)
+        raw_out = res.stdout.strip()
+        code = int(raw_out) if raw_out.isdigit() else None
+        return res.returncode, code, res.stderr.strip()
+
+    rc, http_code, err = _probe_curl(use_resolve=False)
+    if rc == 0 and http_code is not None:
+        if http_code == 502:
+            return VMConnectivityResult(
+                status="BLOCKED",
+                needs_host_resolve=False,
+                k6_version=k6_ver,
+                has_gzip=has_gzip,
+                free_disk_mb=free_disk,
+                free_mem_mb=free_mem,
+                http_status=502,
+                reason=f"Gateway returned HTTP 502 Bad Gateway from {env_label}.",
+            )
+        return VMConnectivityResult(
+            status="CONNECTED",
+            needs_host_resolve=False,
+            k6_version=k6_ver,
+            has_gzip=has_gzip,
+            free_disk_mb=free_disk,
+            free_mem_mb=free_mem,
+            http_status=http_code,
+            reason=f"Direct DNS and HTTP reachability verified from {env_label}.",
+        )
+
+    if effective_resolve_ip and target_host:
+        rc2, http_code2, err2 = _probe_curl(use_resolve=True)
+        if rc2 == 0 and http_code2 is not None:
+            if http_code2 == 502:
+                return VMConnectivityResult(
+                    status="BLOCKED",
+                    needs_host_resolve=True,
+                    resolve_ip=effective_resolve_ip,
+                    k6_version=k6_ver,
+                    has_gzip=has_gzip,
+                    free_disk_mb=free_disk,
+                    free_mem_mb=free_mem,
+                    http_status=502,
+                    reason=f"Gateway returned HTTP 502 Bad Gateway via --resolve on {env_label}.",
+                )
+            return VMConnectivityResult(
+                status="CONNECTED",
+                needs_host_resolve=True,
+                resolve_ip=effective_resolve_ip,
+                k6_version=k6_ver,
+                has_gzip=has_gzip,
+                free_disk_mb=free_disk,
+                free_mem_mb=free_mem,
+                http_status=http_code2,
+                reason=f"Reachable from {env_label} via internal hosts mapping.",
+            )
+        err = f"{err} | resolve retry: {err2}"
+
+    return VMConnectivityResult(
+        status="VM_NETWORK_ISOLATED",
+        k6_version=k6_ver,
+        has_gzip=has_gzip,
+        free_disk_mb=free_disk,
+        free_mem_mb=free_mem,
+        reason=f"{env_label} could not reach target host ({mask_sensitive_text(err)}).",
+    )
+
+
+def check_local_connectivity(
+    target_url: str,
+    target_host: str,
+    target_port: int = 80,
+    resolve_ip: Optional[str] = None,
+) -> VMConnectivityResult:
+    """Verify local k6 binary, single-test mutex, disk/RAM, and HTTP reachability from this machine."""
+    load_dotenv()
+    effective_resolve_ip = (
+        resolve_ip.strip() if isinstance(resolve_ip, str) and resolve_ip.strip() else os.getenv("TARGET_RESOLVE_IP", "").strip()
+    )
+    k6_path = shutil.which("k6")
+    if not k6_path:
+        return VMConnectivityResult(status="BLOCKED", reason="k6 binary is not installed on local machine.")
+
+    k6_ver_proc = subprocess.run(["k6", "version"], capture_output=True, text=True, timeout=10)
+    k6_ver = (k6_ver_proc.stdout or k6_ver_proc.stderr).strip() or "k6"
+
+    active_proc = subprocess.run(["pgrep", "-x", "k6"], capture_output=True, text=True, timeout=10)
+    active_k6 = len([ln for ln in active_proc.stdout.splitlines() if ln.strip()])
+    has_gzip = shutil.which("gzip") is not None
+    disk_usage = shutil.disk_usage(".")
+    free_disk = int(disk_usage.free // (1024 * 1024))
+    mem_proc = subprocess.run(["free", "-m"], capture_output=True, text=True, timeout=10)
+    free_mem = 0
+    for ln in mem_proc.stdout.splitlines():
+        if ln.startswith("Mem:"):
+            parts = ln.split()
+            if parts and parts[-1].isdigit():
+                free_mem = int(parts[-1])
+
+    if active_k6 > 0:
+        return VMConnectivityResult(
+            status="BUSY",
+            k6_version=k6_ver,
+            has_gzip=has_gzip,
+            active_k6_count=active_k6,
+            free_disk_mb=free_disk,
+            free_mem_mb=free_mem,
+            reason=f"Another local k6 process ({active_k6}) is currently running.",
+        )
+
+    return _evaluate_http_probe(
+        run_shell_fn=lambda cmd, t: subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=t),
+        target_url=target_url,
+        target_host=target_host,
+        target_port=target_port,
+        effective_resolve_ip=effective_resolve_ip,
+        k6_ver=k6_ver,
+        has_gzip=has_gzip,
+        free_disk=free_disk,
+        free_mem=free_mem,
+        env_label="local machine",
+    )
+
+
 def check_vm_connectivity(
     target_url: str,
     target_host: str,
@@ -166,12 +326,7 @@ def check_vm_connectivity(
             reason=f"SSH connection to VM failed: {mask_sensitive_text(proc.stderr.strip())}",
         )
 
-    kv: Dict[str, str] = {}
-    for line in proc.stdout.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            kv[k.strip()] = v.strip()
-
+    kv = _parse_kv_stdout(proc.stdout)
     k6_ver = kv.get("K6", "MISSING")
     if k6_ver == "MISSING":
         return VMConnectivityResult(status="BLOCKED", reason="k6 binary is not installed on the Test Runner VM.")
@@ -192,77 +347,17 @@ def check_vm_connectivity(
             reason=f"Another k6 process ({active_k6}) is currently running on the VM.",
         )
 
-    def _probe_curl(use_resolve: bool) -> tuple[int, Optional[int], str]:
-        resolve_flag = f"--resolve {shlex.quote(f'{target_host}:{target_port}:{effective_resolve_ip}')}" if use_resolve else ""
-        cmd = (
-            f"curl -sS -k -o /dev/null -w '%{{http_code}}' --connect-timeout 5 -m 15 "
-            f"{resolve_flag} {shlex.quote(target_url)}"
-        )
-        res = run_ssh_command(vm_cfg, cmd, timeout=25)
-        raw_out = res.stdout.strip()
-        code = int(raw_out) if raw_out.isdigit() else None
-        return res.returncode, code, res.stderr.strip()
-
-    rc, http_code, err = _probe_curl(use_resolve=False)
-    if rc == 0 and http_code is not None:
-        if http_code == 502:
-            return VMConnectivityResult(
-                status="BLOCKED",
-                needs_host_resolve=False,
-                k6_version=k6_ver,
-                has_gzip=has_gzip,
-                free_disk_mb=free_disk,
-                free_mem_mb=free_mem,
-                http_status=502,
-                reason="Gateway returned HTTP 502 Bad Gateway from VM.",
-            )
-        return VMConnectivityResult(
-            status="CONNECTED",
-            needs_host_resolve=False,
-            k6_version=k6_ver,
-            has_gzip=has_gzip,
-            free_disk_mb=free_disk,
-            free_mem_mb=free_mem,
-            http_status=http_code,
-            reason="Direct DNS and HTTP reachability verified from VM.",
-        )
-
-    # DNS failure (curl rc=6) or connect failure: retry with internal hosts resolve
-    if effective_resolve_ip and target_host:
-        rc2, http_code2, err2 = _probe_curl(use_resolve=True)
-        if rc2 == 0 and http_code2 is not None:
-            if http_code2 == 502:
-                return VMConnectivityResult(
-                    status="BLOCKED",
-                    needs_host_resolve=True,
-                    resolve_ip=effective_resolve_ip,
-                    k6_version=k6_ver,
-                    has_gzip=has_gzip,
-                    free_disk_mb=free_disk,
-                    free_mem_mb=free_mem,
-                    http_status=502,
-                    reason="Gateway returned HTTP 502 Bad Gateway via --resolve on VM.",
-                )
-            return VMConnectivityResult(
-                status="CONNECTED",
-                needs_host_resolve=True,
-                resolve_ip=effective_resolve_ip,
-                k6_version=k6_ver,
-                has_gzip=has_gzip,
-                free_disk_mb=free_disk,
-                free_mem_mb=free_mem,
-                http_status=http_code2,
-                reason="Reachable from VM via internal hosts mapping.",
-            )
-        err = f"{err} | resolve retry: {err2}"
-
-    return VMConnectivityResult(
-        status="VM_NETWORK_ISOLATED",
-        k6_version=k6_ver,
+    return _evaluate_http_probe(
+        run_shell_fn=lambda cmd, t: run_ssh_command(vm_cfg, cmd, timeout=t),
+        target_url=target_url,
+        target_host=target_host,
+        target_port=target_port,
+        effective_resolve_ip=effective_resolve_ip,
+        k6_ver=k6_ver,
         has_gzip=has_gzip,
-        free_disk_mb=free_disk,
-        free_mem_mb=free_mem,
-        reason=f"VM could not reach target host ({mask_sensitive_text(err)}).",
+        free_disk=free_disk,
+        free_mem=free_mem,
+        env_label="VM",
     )
 
 
@@ -304,6 +399,74 @@ def ensure_vm_media_cache(
     return abs_dir, sorted(files)
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _stream_command_output(
+    cmd: List[str],
+    timeout_sec: int,
+    log_callback: Optional[Callable[[str], None]] = None,
+    progress_interval_sec: float = 5.0,
+) -> tuple[int, str]:
+    """Run a command with real-time stdout/stderr line streaming and secret masking."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=False,
+        bufsize=0,
+    )
+    chunks: List[str] = []
+    last_progress_ts = 0.0
+
+    def _emit(line: str, is_cr: bool) -> None:
+        nonlocal last_progress_ts
+        if not log_callback:
+            return
+        cleaned = _ANSI_RE.sub("", line).strip()
+        if not cleaned or set(cleaned) <= {"#", "*", "-", "="}:
+            return
+        if is_cr:
+            now = time.monotonic()
+            if now - last_progress_ts < progress_interval_sec:
+                return
+            last_progress_ts = now
+        try:
+            log_callback(mask_sensitive_text(cleaned))
+        except Exception:
+            pass
+
+    def _reader() -> None:
+        buf = bytearray()
+        assert proc.stdout is not None
+        while True:
+            byte = proc.stdout.read(1)
+            if not byte:
+                break
+            if byte in (b"\n", b"\r"):
+                text = buf.decode("utf-8", errors="replace")
+                buf.clear()
+                chunks.append(text + ("\n" if byte == b"\n" else "\r"))
+                _emit(text, is_cr=(byte == b"\r"))
+            else:
+                buf.extend(byte)
+        if buf:
+            tail = buf.decode("utf-8", errors="replace")
+            chunks.append(tail)
+            _emit(tail, is_cr=False)
+
+    reader_thread = threading.Thread(target=_reader, daemon=True)
+    reader_thread.start()
+    try:
+        rc = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        reader_thread.join(timeout=5)
+        raise
+    reader_thread.join(timeout=5)
+    return rc, "".join(chunks)
+
+
 def execute_k6_test(
     mode: Literal["vm", "local"],
     run_id: str,
@@ -314,6 +477,7 @@ def execute_k6_test(
     collect_csv: bool = False,
     timeout_sec: int = 1200,
     cfg: Optional[VMConfig] = None,
+    log_callback: Optional[Callable[[str], None]] = None,
 ) -> K6RunResult:
     """Execute k6 locally or on the Test Runner VM, returning parsed metrics and paths."""
     local_results_dir.mkdir(parents=True, exist_ok=True)
@@ -337,11 +501,10 @@ def execute_k6_test(
         run_cmd.append(str(script_path))
 
         started_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        proc = subprocess.run(run_cmd, capture_output=True, text=True, timeout=timeout_sec)
+        rc, combined_local = _stream_command_output(run_cmd, timeout_sec=timeout_sec, log_callback=log_callback)
         ended_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
         metrics = parse_summary_json(local_summary) if local_summary.exists() else None
-        combined_local = proc.stdout + "\n" + proc.stderr
-        aborted = proc.returncode not in {0, 99} or "abortOnFail" in combined_local
+        aborted = rc not in {0, 99} or "abortOnFail" in combined_local
         clean_console = extract_clean_k6_console(
             combined_local,
             summary_path=local_summary if local_summary.exists() else None,
@@ -349,7 +512,7 @@ def execute_k6_test(
         )
         return K6RunResult(
             test_id=test_id,
-            exit_code=proc.returncode,
+            exit_code=rc,
             aborted_early=aborted,
             summary_path=local_summary,
             csv_path=local_csv if (local_csv and local_csv.exists()) else None,
@@ -357,6 +520,7 @@ def execute_k6_test(
             console_tail=mask_sensitive_text(clean_console[-6000:]),
             started_at=started_at,
             ended_at=ended_at,
+            failed_http_codes=sorted({int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", combined_local)}),
         )
 
     # Remote VM mode
@@ -394,7 +558,11 @@ def execute_k6_test(
         f"{csv_flag} {env_flags} {shlex.quote(remote_script_name)}"
     )
     started_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    run_proc = run_ssh_command(vm_cfg, exec_cmd, timeout=timeout_sec)
+    rc, combined_log = _stream_command_output(
+        _ssh_base_args(vm_cfg) + [exec_cmd],
+        timeout_sec=timeout_sec,
+        log_callback=log_callback,
+    )
     ended_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
     # 3) Download summary.json
@@ -429,8 +597,7 @@ def execute_k6_test(
             run_ssh_command(vm_cfg, f"rm -f {remote_run_dir}/{shlex.quote(remote_csv)}.gz", timeout=20)
 
     metrics = parse_summary_json(local_summary) if local_summary.exists() else None
-    combined_log = run_proc.stdout + "\n" + run_proc.stderr
-    aborted = run_proc.returncode not in {0, 99} or "abortOnFail" in combined_log
+    aborted = rc not in {0, 99} or "abortOnFail" in combined_log
     clean_console = extract_clean_k6_console(
         combined_log,
         summary_path=local_summary if local_summary.exists() else None,
@@ -439,7 +606,7 @@ def execute_k6_test(
 
     return K6RunResult(
         test_id=test_id,
-        exit_code=run_proc.returncode,
+        exit_code=rc,
         aborted_early=aborted,
         summary_path=local_summary,
         csv_path=downloaded_csv,
@@ -447,5 +614,6 @@ def execute_k6_test(
         console_tail=mask_sensitive_text(clean_console[-6000:]),
         started_at=started_at,
         ended_at=ended_at,
+        failed_http_codes=sorted({int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", combined_log)}),
     )
 

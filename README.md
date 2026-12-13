@@ -70,9 +70,10 @@ flowchart TD
 ├── docs/                     # مستندات طراحی ماشین حالت، تحلیل پله‌ای، استاندارد k6 و نقشه راه
 ├── src/                      # هسته اصلی اجرا و ارکستراسیون پلتفرم
 │   ├── cli.py                # رابط خط فرمان برای اجرا و بازیابی چک‌پوینت‌های SqliteSaver
-│   ├── graph/                # تعریف State، زیرگراف اتصال VM و ماشین حالت ۸ مرحله‌ای LangGraph
+│   ├── web/                  # پنل وب MVP مبتنی بر FastAPI برای شروع، پایش زنده و آپلود گرافانا
+│   ├── graph/                # تعریف State، زیرگراف اتصال VM/Local و ماشین حالت ۸ مرحله‌ای LangGraph
 │   ├── llm/                  # لایه انتزاعی مدل زبانی و تحلیل تصویر (Gemini / OpenAI-compatible)
-│   └── tools/                # پارس cURL، آنالایزر JSON/CSV k6، رانر SSH، کلاینت Git و گزارش‌ساز GLFM
+│   └── tools/                # پارس cURL، آنالایزر JSON/CSV k6، رانر VM/Local، کلاینت Git و گزارش‌ساز GLFM
 ├── scripts/                  # اسکریپت‌های کمکی اتصال و اعتبارسنجی (تست اتصال مخزن Git)
 ├── templates/                # قالب پارامتریک k6، اسکریپت‌های مرجع و رانر ریموت
 ├── tests/                    # تست‌های واحد و یکپارچه End-to-End با SqliteSaver و Dry-Run
@@ -102,10 +103,11 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-### ۳. اجرای تست‌های واحد و یکپارچه و CLI گراف
+### ۳. اجرای پنل وب MVP، تست‌های خودکار و CLI گراف
 
 ```bash
 ./.venv/bin/pytest -v
+./.venv/bin/uvicorn src.web.app:app --host 127.0.0.1 --port 8080
 ./.venv/bin/python -m src.cli --thread-id run_demo --config-json path/to/config.json
 ```
 
