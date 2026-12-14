@@ -171,26 +171,81 @@ def _build_base_env(state: StressTestState) -> Dict[str, str]:
 
 
 class ExtraContextExtraction(BaseModel):
-    """Structured overrides and analysis notes extracted from free-text user notes."""
+    """Structured overrides and analysis notes extracted from free-text user notes or Q&A."""
 
+    architecture_flavor: Optional[str] = None
     active_workers: Optional[int] = None
     skip_grafana: Optional[bool] = None
     execution_mode: Optional[Literal["vm", "local"]] = None
     request_timeout_sec: Optional[int] = None
     target_rpm: Optional[float] = None
     sla_p95_ms: Optional[float] = None
+    breakpoint_p95_ms: Optional[float] = None
+    cool_down_sec: Optional[float] = None
+    interactive_approval: Optional[bool] = None
+    remote_media_dir: Optional[str] = None
+    local_media_dir: Optional[str] = None
+    issue_iid: Optional[int] = None
+    project_id: Optional[str] = None
+    previous_rpm: Optional[float] = None
+    previous_note_url: Optional[str] = None
+    upload_grafana_to_gitlab: Optional[bool] = None
+    verify_gitlab_markdown: Optional[bool] = None
+    resolve_ip: Optional[str] = None
     analysis_summary: str = ""
+
+    def to_overrides_dict(self) -> Dict[str, Any]:
+        """Return non-null config overrides suitable for StartRunRequest / StressTestState."""
+        data = self.model_dump(exclude={"analysis_summary"}, exclude_none=True)
+        return {k: v for k, v in data.items() if v != ""}
+
+    def describe_persian(self) -> List[str]:
+        """Return concise Persian pills describing extracted config overrides."""
+        labels: List[str] = []
+        if self.architecture_flavor:
+            labels.append(f"بستر: {self.architecture_flavor}")
+        if self.execution_mode:
+            labels.append("محیط: سیستم محلی" if self.execution_mode == "local" else "محیط: ماشین مجازی (VM)")
+        if self.target_rpm is not None:
+            labels.append(f"نرخ هدف: {self.target_rpm:g} RPM")
+        if self.sla_p95_ms is not None:
+            labels.append(f"SLA (p95): {self.sla_p95_ms / 1000.0:g}s")
+        if self.breakpoint_p95_ms is not None:
+            labels.append(f"نقطه شکست: {self.breakpoint_p95_ms / 1000.0:g}s")
+        if self.request_timeout_sec is not None:
+            labels.append(f"تایم‌اوت: {self.request_timeout_sec}s")
+        if self.cool_down_sec is not None:
+            labels.append(f"خنک‌سازی: {self.cool_down_sec:g}s")
+        if self.active_workers is not None:
+            labels.append(f"ورکرهای فعال: {self.active_workers}")
+        if self.skip_grafana is not None:
+            labels.append("گرافانا: غیرفعال" if self.skip_grafana else "گرافانا: فعال (فاز ۶)")
+        if self.interactive_approval is not None:
+            labels.append("تایید دستی: فعال" if self.interactive_approval else "تایید دستی: خودکار")
+        if self.remote_media_dir:
+            labels.append(f"مسیر مدیا VM: {self.remote_media_dir}")
+        if self.local_media_dir:
+            labels.append(f"مسیر مدیا محلی: {self.local_media_dir}")
+        if self.issue_iid:
+            labels.append(f"ایشو گیت‌لب: #{self.issue_iid}")
+        if self.project_id:
+            labels.append(f"پروژه گیت‌لب: {self.project_id}")
+        if self.previous_rpm is not None:
+            labels.append(f"نرخ سابقه: {self.previous_rpm:g} RPM")
+        if self.previous_note_url:
+            labels.append("لینک مقایسه: ثبت شد")
+        if self.upload_grafana_to_gitlab:
+            labels.append("آپلود تصاویر در گیت‌لب: فعال")
+        if self.verify_gitlab_markdown:
+            labels.append("تایید رندر GLFM گیت‌لب: فعال")
+        return labels
 
 
 _DIGITS_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 
-def extract_extra_context(text: str, use_llm: bool = True) -> ExtraContextExtraction:
-    """Parse free-text supplementary notes into execution overrides and infra context."""
-    raw = (text or "").strip()
-    if not raw:
-        return ExtraContextExtraction()
-
+def _extract_deterministic_context(raw: str) -> ExtraContextExtraction:
+    """Fast regex/keyword extraction fallback for Persian & English test configuration notes."""
     norm = raw.translate(_DIGITS_TRANS)
     lower = norm.lower()
 
@@ -207,26 +262,121 @@ def extract_extra_context(text: str, use_llm: bool = True) -> ExtraContextExtrac
         timeout_sec = int(m_to.group(1))
 
     target_rpm: Optional[float] = None
-    m_rpm = re.search(r"(?:نرخ\s*هدف|target[\s_]*rpm)[^\d\n]{0,16}(\d+(?:\.\d+)?)", lower)
-    if m_rpm:
+    m_rpm = re.search(r"(?:نرخ\s*هدف|target[\s_]*rpm|rpm\s*هدف)[^\d\n]{0,16}(\d+(?:\.\d+)?)", lower) or re.search(
+        r"(\d+(?:\.\d+)?)\s*rpm\b", lower
+    )
+    if m_rpm and not re.search(r"(?:قبلی|previous|سابقه)\s*[^\d\n]{0,12}" + re.escape(m_rpm.group(1)), lower):
         target_rpm = float(m_rpm.group(1))
 
+    sla_p95_ms: Optional[float] = None
+    m_sla = re.search(r"(?:sla|تاخیر\s*مجاز|p95)[^\d\n]{0,18}(\d+(?:\.\d+)?)\s*(ms|s|ثانیه|میلی)?", lower)
+    if m_sla:
+        val = float(m_sla.group(1))
+        unit = (m_sla.group(2) or "").strip()
+        if unit in {"s", "ثانیه"} or (not unit and val <= 30):
+            sla_p95_ms = val * 1000.0
+        else:
+            sla_p95_ms = val
+
+    breakpoint_ms: Optional[float] = None
+    m_bp = re.search(r"(?:نقطه\s*شکست|breakpoint)[^\d\n]{0,16}(\d+(?:\.\d+)?)\s*(ms|s|ثانیه|میلی)?", lower)
+    if m_bp:
+        val = float(m_bp.group(1))
+        unit = (m_bp.group(2) or "").strip()
+        breakpoint_ms = val * 1000.0 if (unit in {"s", "ثانیه"} or (not unit and val <= 300)) else val
+
+    cool_down_sec: Optional[float] = None
+    m_cd = re.search(r"(?:خنک[‌\s]?سازی|cool[_\s-]?down)[^\d\n]{0,16}(\d+(?:\.\d+)?)", lower)
+    if m_cd:
+        cool_down_sec = float(m_cd.group(1))
+
+    arch: Optional[str] = None
+    if any(k in lower for k in ("کندویی غیر", "غیر رمز", "unencrypted")):
+        arch = "کندویی غیر رمزنگاری‌شده"
+    elif any(k in lower for k in ("کندویی رمز", "encrypted")):
+        arch = "کندویی رمزنگاری‌شده"
+    elif any(k in lower for k in ("cerebro", "بک مشترک")):
+        arch = "بک مشترک (Cerebro)"
+    elif "کانتینری مستقل" in lower:
+        arch = "کانتینری مستقل"
+
     skip_graf: Optional[bool] = None
-    if any(k in lower for k in ("بدون گرافانا", "گرافانا ندارد", "گرافانا نداریم", "skip grafana", "no grafana")):
+    if any(k in lower for k in ("بدون گرافانا", "گرافانا ندارد", "گرافانا نداریم", "گرافانا غیرفعال", "skip grafana", "no grafana")):
         skip_graf = True
+    elif any(k in lower for k in ("گرافانا فعال", "با گرافانا", "گرافانا بگیریم")):
+        skip_graf = False
+
+    interactive: Optional[bool] = None
+    if any(k in lower for k in ("تایید خودکار", "بدون تایید دستی", "بدون مکث", "auto approve")):
+        interactive = False
+    elif any(k in lower for k in ("تایید دستی", "توقف تایید", "hitl")):
+        interactive = True
 
     exec_mode: Optional[Literal["vm", "local"]] = None
     if any(k in lower for k in ("حالت محلی", "از سیستم خودم", "اجرای محلی", "local mode")):
         exec_mode = "local"
+    elif any(k in lower for k in ("روی vm", "ماشین مجازی", "vm mode")):
+        exec_mode = "vm"
 
-    base = ExtraContextExtraction(
+    issue_iid: Optional[int] = None
+    m_iss = re.search(r"(?:ایشو|شماره\s*ایشو|issue|work_items/)[^\d#\n]{0,12}#?(\d+)", lower) or re.search(
+        r"(?:^|\s)#(\d{2,6})\b", lower
+    )
+    if m_iss:
+        issue_iid = int(m_iss.group(1))
+
+    project_id: Optional[str] = None
+    m_proj = re.search(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", norm)
+    if m_proj and not m_proj.group(1).startswith("http"):
+        project_id = m_proj.group(1)
+
+    prev_note_url: Optional[str] = None
+    m_url = re.search(r"(https?://\S+#note_\d+)", norm)
+    if m_url:
+        prev_note_url = m_url.group(1).rstrip(").,;\"'")
+
+    prev_rpm: Optional[float] = None
+    m_prpm = re.search(r"(?:قبلی|سابقه|previous)[^\d\n]{0,18}(\d+(?:\.\d+)?)\s*(?:rpm)?", lower)
+    if m_prpm:
+        prev_rpm = float(m_prpm.group(1))
+
+    remote_media: Optional[str] = None
+    m_rm = re.search(r"(~\/[A-Za-z0-9_./-]+)", norm)
+    if m_rm:
+        remote_media = m_rm.group(1).rstrip(").,;\"'")
+
+    upload_gl: Optional[bool] = True if any(k in lower for k in ("آپلود گرافانا", "آپلود نمودار", "upload grafana")) else None
+    verify_gl: Optional[bool] = True if any(k in lower for k in ("بررسی glfm", "اعتبارسنجی گیت‌لب", "verify markdown")) else None
+
+    return ExtraContextExtraction(
+        architecture_flavor=arch,
         active_workers=workers,
         skip_grafana=skip_graf,
         execution_mode=exec_mode,
         request_timeout_sec=timeout_sec,
         target_rpm=target_rpm,
+        sla_p95_ms=sla_p95_ms,
+        breakpoint_p95_ms=breakpoint_ms,
+        cool_down_sec=cool_down_sec,
+        interactive_approval=interactive,
+        remote_media_dir=remote_media,
+        issue_iid=issue_iid,
+        project_id=project_id,
+        previous_rpm=prev_rpm,
+        previous_note_url=prev_note_url,
+        upload_grafana_to_gitlab=upload_gl,
+        verify_gitlab_markdown=verify_gl,
         analysis_summary=raw,
     )
+
+
+def extract_extra_context(text: str, use_llm: bool = True) -> ExtraContextExtraction:
+    """Parse free-text supplementary notes or Q&A answers into execution overrides and infra context."""
+    raw = (text or "").strip()
+    if not raw:
+        return ExtraContextExtraction()
+
+    base = _extract_deterministic_context(raw)
 
     if use_llm:
         try:
@@ -235,20 +385,22 @@ def extract_extra_context(text: str, use_llm: bool = True) -> ExtraContextExtrac
                 llm = get_llm(role="analyst").with_structured_output(ExtraContextExtraction)
                 prompt = (
                     "Extract any explicit stress-test execution overrides and clean Persian infrastructure notes "
-                    "from this free-text user note. Only set override fields if explicitly stated; preserve the notes concisely.\n\n"
-                    f"USER NOTE:\n{raw}"
+                    "from this user text / interactive Q&A answers. Valid architecture_flavor values: "
+                    "'کندویی غیر رمزنگاری‌شده', 'کندویی رمزنگاری‌شده', 'بک مشترک (Cerebro)', 'کانتینری مستقل'. "
+                    "Only set override fields when stated or clearly implied by a selected preset; preserve remaining notes concisely in Persian.\n\n"
+                    f"USER INPUT:\n{raw}"
                 )
                 ai_res = llm.invoke(prompt)
                 if isinstance(ai_res, ExtraContextExtraction):
-                    return ExtraContextExtraction(
-                        active_workers=ai_res.active_workers if ai_res.active_workers is not None else base.active_workers,
-                        skip_grafana=ai_res.skip_grafana if ai_res.skip_grafana is not None else base.skip_grafana,
-                        execution_mode=ai_res.execution_mode or base.execution_mode,
-                        request_timeout_sec=ai_res.request_timeout_sec or base.request_timeout_sec,
-                        target_rpm=ai_res.target_rpm or base.target_rpm,
-                        sla_p95_ms=ai_res.sla_p95_ms or base.sla_p95_ms,
-                        analysis_summary=(ai_res.analysis_summary or "").strip() or raw,
-                    )
+                    merged: Dict[str, Any] = {}
+                    for fname in ExtraContextExtraction.model_fields:
+                        if fname == "analysis_summary":
+                            continue
+                        ai_val = getattr(ai_res, fname)
+                        base_val = getattr(base, fname)
+                        merged[fname] = ai_val if ai_val is not None else base_val
+                    merged["analysis_summary"] = (ai_res.analysis_summary or "").strip() or raw
+                    return ExtraContextExtraction(**merged)
         except Exception:
             pass
 
@@ -469,8 +621,9 @@ def build_stress_test_graph(
 
     def phase0_parse_curl_node(state: StressTestState) -> Dict[str, Any]:
         parsed = parse_curl(state["curl_command"])
+        has_free_text = bool(str(state.get("extra_context") or "").strip())
         raw_notes = str(state.get("extra_context") or state.get("infra_notes") or "").strip()
-        use_llm = bool(state.get("parse_extra_context_with_llm", state.get("cool_down_sec", 45.0) > 0))
+        use_llm = bool(state.get("parse_extra_context_with_llm", has_free_text and state.get("cool_down_sec", 45.0) > 0))
         extracted = extract_extra_context(raw_notes, use_llm=use_llm) if raw_notes else ExtraContextExtraction()
 
         updates: Dict[str, Any] = {
@@ -489,24 +642,19 @@ def build_stress_test_graph(
         }
         if raw_notes:
             updates["infra_notes"] = extracted.analysis_summary or raw_notes
-            if extracted.active_workers is not None:
-                updates["active_workers"] = extracted.active_workers
-            if extracted.skip_grafana is True:
-                updates["skip_grafana"] = True
-            if extracted.execution_mode:
-                updates["execution_mode"] = extracted.execution_mode
-            if extracted.request_timeout_sec:
-                updates["request_timeout_sec"] = extracted.request_timeout_sec
-            if extracted.target_rpm:
-                updates["target_rpm"] = extracted.target_rpm
-            if extracted.sla_p95_ms:
-                updates["sla_p95_ms"] = extracted.sla_p95_ms
+            for k, val in extracted.to_overrides_dict().items():
+                if k in {"issue_iid", "project_id", "remote_media_dir", "local_media_dir", "previous_note_url", "resolve_ip"} and state.get(k):
+                    continue
+                if k in {"previous_rpm", "active_workers", "request_timeout_sec"} and state.get(k) is not None:
+                    continue
+                updates[k] = val
             _log(
                 {**state, **updates},
                 "phase0_extra_context",
                 f"Extracted from free-text notes: workers={updates.get('active_workers', state.get('active_workers'))}, "
                 f"skip_grafana={updates.get('skip_grafana', state.get('skip_grafana'))}, "
-                f"timeout={updates.get('request_timeout_sec', state.get('request_timeout_sec'))}",
+                f"timeout={updates.get('request_timeout_sec', state.get('request_timeout_sec'))}, "
+                f"rpm={updates.get('target_rpm', state.get('target_rpm'))}",
             )
 
         _log(
@@ -928,6 +1076,7 @@ def build_stress_test_graph(
         # Optional upload of per-test screenshots to GitLab project uploads
         upload_warning = ""
         if state.get("upload_grafana_to_gitlab") and state.get("project_id") and (by_test_paths or img_paths):
+            _log(state, "phase6_grafana", f"Uploading {len(img_paths)} Grafana screenshot(s) to GitLab...")
             try:
                 client = GitLabClient()
                 uploaded_cache: Dict[str, List[str]] = {}
@@ -949,12 +1098,14 @@ def build_stress_test_graph(
                                 links.append(pair)
                     if bucket_links:
                         links_by_test[bucket] = bucket_links
+                _log(state, "phase6_grafana", f"GitLab upload finished ({len(links)} link(s) attached).")
             except Exception as exc:
                 upload_warning = f"(خطا در آپلود تصاویر گرافانا به گیت‌لب: {exc})"
                 _log(state, "phase6_grafana", f"GitLab upload failed (Vision will still proceed): {exc}")
 
         # Optional Vision analysis if screenshots provided and configured model supports vision
         if img_paths and supports_vision(role="analyst") and not notes:
+            _log(state, "phase6_grafana", f"Running Vision root-cause analysis on {len(img_paths)} image(s)...")
             infra_parts: List[str] = []
             if state.get("active_workers"):
                 infra_parts.append(f"Active service workers: {state['active_workers']} per container.")
@@ -969,15 +1120,16 @@ def build_stress_test_graph(
                     "type": "text",
                     "text": (
                         "Analyze these Grafana container screenshots concisely in Persian for root-cause performance correlation:\n"
-                        "1) Start with a single 2-line Persian executive summary sentence.\n"
-                        "2) Per-container CPU min/max/avg (flag >80%), Cgroup Memory min/max, Process Memory min/max (flag >=100%), Load 1m, Swap.\n"
-                        "3) Load Balancer symmetry: explicitly check if traffic hit only a subset of containers while others stayed idle (<5% CPU).\n"
-                        "4) OOMKill / Worker Restart correlation: check for sudden drops in Cgroup/Process Memory matching k6 error timestamps.\n"
-                        "5) Provide 1-2 concrete remediation actions (LB upstream, RAM limit, or worker tuning)."
+                        "1) Start with a single 2-line Persian executive summary (without listing per-container stats inside this first paragraph).\n"
+                        "2) State Load Balancer symmetry explicitly (e.g. 'توازن بار بین هر N کانتینر برقرار است' OR 'عدم تقارن لودبالانسر: فقط روی کانتینر ...').\n"
+                        "3) List EVERY visible container as one structured bullet per line using this EXACT format so the report builder converts it into a clean RTL table:\n"
+                        "   * **کانتینر <name>:** CPU میانگین <avg>% / بیشینه <max>% | Cgroup Memory بیشینه <cg>% | Process Memory بیشینه <pm>% | وضعیت: <concise Persian status/event>\n"
+                        "4) Correlate any sudden Cgroup/Process Memory drops or >=90% saturation with k6 error timestamps.\n"
+                        "5) Provide 1-2 non-boilerplate remediation actions strictly grounded in the evidence (never ask to fix LB if LB is already balanced).\n"
                         + infra_hint
                         + win_hint
                         + fail_hint
-                        + " IMPORTANT GLFM RULES: Every bullet MUST start with a Persian word (e.g. '* **کانتینر lip-reading-1:** ...', NEVER '- lip-reading-1:'), use ASCII '1. ', '2. ' for numbered items, and do NOT use backticks or ** inside {+...+} or {-...-}."
+                        + " IMPORTANT GLFM RULES: Every bullet MUST start with a Persian word, use ASCII '1. ', '2. ' for numbered items, and do NOT use backticks or ** inside {+...+} or {-...-}."
                     ),
                 }
             ]

@@ -574,20 +574,20 @@ def test_chronic_sla_p95_breach_skips_phase4_retry(tmp_path: Path, monkeypatch):
     md = final["final_report_md"]
     assert final["status"] == "COMPLETED"
     assert final["glfm_violations"] == []
-    # 1) All 3 main tests have individual sections, timestamps, clean terminal outputs, and Grafana details
-    assert "### آزمون 1 —" in md
-    assert "### آزمون 2 —" in md
-    assert "### آزمون 3 —" in md
-    assert md.count("مشاهده خروجی تمیز ترمینال آزمون") == 3
+    # 1) All 3 main tests have flat individual collapsible sections, timestamps, clean terminal outputs, and Grafana details
+    assert "آزمون 1 —" in md
+    assert "آزمون 2 —" in md
+    assert "آزمون 3 —" in md
+    assert md.count("و خروجی کامل کنسول</summary>") == 3
     assert "/uploads/s1.png" in md and "/uploads/r1.png" in md and "/uploads/p1.png" in md
-    # 2) Zero '-' dashes in SLA timing table for sending & waiting rows
+    # 2) Unified k6 table avoids repetitive 'مقدار' and placeholder dashes
     assert "مقدار `-`" not in md
     # 3) All 4 required items inside Executive Summary
     assert "نرخ پایدار سرویس با منابع کنونی" in md
-    assert "زمان پاسخگویی تحت این فشار" in md
+    assert "زمان پاسخگویی و آستانه SLA" in md
     assert "حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد" in md
     assert "0 req/s" in md
-    assert "وضعیت منابع و یافته‌های گرافانا" in md
+    assert "وضعیت منابع و علت ریشه‌ای (Grafana)" in md
 
 
 def test_local_mode_checks_connectivity_prompts_media_and_skips_grafana(tmp_path: Path, monkeypatch):
@@ -1043,14 +1043,15 @@ def test_glfm_three_templates_and_strict_validator():
     assert GLFMValidator.validate(aborted_md) == []
     assert "> [!WARNING]\n>\n\n> **علت توقف خودکار و هشدار پایداری:**" in aborted_md
 
-    # 4) Privacy/GLFM sanitizer & validator catches leaks + fixes dirty markdown
+    # 4) Privacy/GLFM sanitizer & validator catches leaks + fixes dirty markdown (including table inside <details>)
     dirty = (
         "# گزارش\n\n---\n## 🎯 نتیجه‌گیری نهایی\nخلاصه\n---\n\n"
         "### بخش جزئیات\n\n"
         "> [!WARNING]\n> هشدار تست روی 192.168.10.22 با فایل /home/user/vid.mp4 و x-api-key: abcdef12345678\n\n"
         "* ارجاع در [کامنت ۶۹۹۴۸۱۶](https://gitlab.example.com/p/-/work_items/504#note_6994816)\n\n"
-        "| ستون فارسی | مقدار |\n| :--- | :--- |\n| مورد | ۱۰۰ |\n\n"
-        "---\n\n<details>\n<summary>عنوان فارسی</summary>\n\n```bash\necho ok\n```\n\n</details>\n\n---\n"
+        "---\n\n<details>\n<summary>عنوان فارسی</summary>\n\n"
+        "| ستون فارسی | زمان |\n| :--- | :--- |\n| مورد | ۱۰۰ |\n\n"
+        "```bash\necho ok\n```\n\n</details>\n\n---\n"
     )
     raw_violations = GLFMValidator.validate(dirty)
     assert any("192.168" in v or "private" in v.lower() for v in raw_violations)
@@ -1065,10 +1066,112 @@ def test_glfm_three_templates_and_strict_validator():
     assert "[**این کامنت**](https://gitlab.example.com/p/-/work_items/504#note_6994816)" in fixed
     assert GLFMValidator.validate(fixed) == []
 
-    # 5) Rendered HTML verifier catches unbalanced tags and leaked raw markdown
+    # 5) Validator enforces v2 rules: no nested <details>, no bare tables outside <details>
+    nested_bad = (
+        "# گزارش\n\n## 🎯 نتیجه‌گیری نهایی\nخلاصه\n\n### بخش\n\n---\n\n"
+        '<details dir="rtl" align="right"><summary dir="rtl">بیرونی</summary>\n\n'
+        '<details dir="rtl" align="right"><summary dir="rtl">داخلی</summary>\n\nمتن\n\n</details>\n\n</details>\n\n---\n'
+    )
+    assert any("Nested <details>" in v for v in GLFMValidator.validate(nested_bad))
+
+    bare_tbl = (
+        "# گزارش\n\n## 🎯 نتیجه‌گیری نهایی\nخلاصه\n\n### بخش\n\n"
+        '<div dir="rtl" align="right">\n\n| ستون | مقدار |\n| ---: | ---: |\n| الف | ۱۰ |\n\n</div>\n'
+    )
+    assert any("inside a collapsible <details>" in v for v in GLFMValidator.validate(bare_tbl))
+
+    # 6) Rendered HTML verifier catches unbalanced tags and leaked raw markdown
     assert GLFMValidator.verify_rendered_html("<details><summary>ok</summary><table><tr></tr></table></details>") == []
     bad_html_errs = GLFMValidator.verify_rendered_html("<details><summary>ok</summary><p>``` | :--- | {+bad+}</p>")
     assert len(bad_html_errs) >= 3
+
+
+def test_v2_aborted_report_collapsible_containers_width300_and_non_contradictory_remediation():
+    from src.tools.glfm_reporter import GLFMValidator, TestRunReportItem, build_aborted_blocked_report
+
+    m = K6SummaryMetrics(
+        total_requests=33,
+        failed_requests=2,
+        error_rate=2.0 / 33.0,
+        rps=0.53,
+        rpm=31.95,
+        avg_ms=5380.0,
+        med_ms=5030.0,
+        min_ms=31.74,
+        max_ms=10250.0,
+        p90_ms=8520.0,
+        p95_ms=9670.0,
+        sending_avg_ms=15.96,
+        sending_med_ms=12.50,
+        sending_min_ms=2.89,
+        sending_max_ms=60.52,
+        sending_p90_ms=30.42,
+        sending_p95_ms=33.20,
+        waiting_avg_ms=5370.0,
+        waiting_med_ms=5020.0,
+        waiting_min_ms=22.58,
+        waiting_max_ms=10220.0,
+        waiting_p90_ms=8510.0,
+        waiting_p95_ms=9620.0,
+        checks_passed=95,
+        checks_failed=4,
+        expected_avg_ms=5400.0,
+        expected_med_ms=5030.0,
+        expected_min_ms=2680.0,
+        expected_max_ms=9820.0,
+        expected_p90_ms=7920.0,
+        expected_p95_ms=9120.0,
+    )
+    graf_notes = (
+        "توازن بار بین هر ۸ کانتینر برقرار شده است (CPU میانگین 8.4% تا 20.1%، Swap برابر 0.0%)؛ اما حافظه فرآیند اشباع شد.\n"
+        "* **کانتینر lip-reading-1:** CPU میانگین 13.4% / بیشینه 85.0% | Cgroup Memory بیشینه 88.7% | Process Memory بیشینه 108.0% | وضعیت: اشباع رم و هشدار Memory\n"
+        "* **کانتینر lip-reading-2:** CPU میانگین 19.4% / بیشینه 88.7% | Cgroup Memory بیشینه 81.9% | Process Memory بیشینه 96.5% | وضعیت: افت ناگهانی رم حوالی 12:31:20\n"
+        "* **کانتینر lip-reading-3:** CPU میانگین 8.4% / بیشینه 69.3% | Cgroup Memory بیشینه 89.6% | Process Memory بیشینه 98.4% | وضعیت: هشدار Memory\n"
+        "* **کانتینر lip-reading-4:** CPU میانگین 20.1% / بیشینه 94.1% | Cgroup Memory بیشینه 98.4% | Process Memory بیشینه 99.8% | وضعیت: سقوط حافظه حوالی 12:31:45\n"
+    )
+    links = [(f"نمودار {i}", f"/uploads/x/lip{i}.png") for i in range(1, 9)]
+    md = build_aborted_blocked_report(
+        service_name="lipReading",
+        architecture_flavor="کندویی غیر رمزنگاری‌شده",
+        target_url="http://service.internal.example.com/lipReading",
+        curl_masked="curl -sS http://service.internal.example.com/lipReading",
+        target_rpm=300.0,
+        execution_timestamp="2026-12-14 09:13 UTC",
+        script_name="templates/k6_parametric_template.js",
+        summary_run=m,
+        grafana_notes=graf_notes,
+        grafana_resource_brief="توازن بار لودبالانسر بین هر ۸ کانتینر برقرار شده است؛ اما با ۴ ورکر روی ۸ GiB رم، حافظه فرآیند تا ۱۰۸٪ اشباع شد.",
+        grafana_image_links=links,
+        error_message="Phase 3 (3 VUs × 5m) smoke test stopped/failed (6.06% error | HTTP 502 | abortOnFail).",
+        previous_note_url="https://gitlab.example.com/g/p/-/work_items/504#note_7012199",
+        previous_rpm=78.3,
+        active_workers=4,
+        test_runs=[
+            TestRunReportItem(
+                phase="phase3_smoke_3_5",
+                test_id="p3",
+                title="اسموک ۳ کاربر × ۵ دقیقه",
+                started_at="2026-12-14 12:30:59",
+                ended_at="2026-12-14 12:32:04",
+                metrics=m,
+                failure_timeline=[
+                    {"time": "12:31:18", "file": "video5.mp4", "duration_ms": "10251", "status_code": "502"},
+                    {"time": "12:31:38", "file": "video2.mp4", "duration_ms": "31.74", "status_code": "502"},
+                ],
+            )
+        ],
+    )
+    assert GLFMValidator.validate(md) == []
+    # Raw English error_message must not be duplicated verbatim in WARNING
+    assert "Phase 3 (3 VUs × 5m) smoke test stopped/failed" not in md
+    # Container table must be collapsed inside <details>
+    assert "| نام کانتینر | مصرف CPU (میانگین / بیشینه) |" in md
+    assert "| **کانتینر `lip-reading-1`** | `13.4%` / `85.0%` | `88.7%` | `108.0%` |" in md
+    # Grafana 8 images laid out 2 per row at width=300
+    assert "{width=300}" in md
+    # Non-contradictory remediations: LB is balanced so must NOT suggest fixing Load Balancing; should suggest worker reduction (4 -> 2)
+    assert "اصلاح توزیع بار در Load Balancer" not in md
+    assert "تعداد ورکرها به `2`" in md
 
 
 def test_expected_response_metrics_and_failure_timeline(tmp_path: Path):
@@ -1292,6 +1395,105 @@ def test_gitlab_upload_failure_does_not_suppress_vision_analysis(tmp_path: Path,
     assert "عدم تقارن بین کانتینرها" in done["grafana_notes"]
     assert "401 Client Error" not in done["final_report_md"]
     assert done["glfm_violations"] == []
+
+
+def test_web_config_qa_schema_interpret_and_grafana_thumbnail(tmp_path: Path, monkeypatch):
+    import time
+    from fastapi.testclient import TestClient
+    from src.graph.workflow import extract_extra_context
+    from src.web.app import create_app
+
+    rich_note = (
+        "بستر سرویس کندویی غیر رمزنگاری‌شده است، با ۲ ورکر فعال، نرخ هدف 300 RPM، SLA 2 ثانیه، "
+        "تایید خودکار و بدون مکث، ایشو #504 در group/sub/qc با نرخ قبلی 78.3 RPM، "
+        "لینک https://gitlab.example.com/group/sub/qc/-/work_items/504#note_9911، "
+        "مسیر ~/k6_data/speaking و آپلود گرافانا فعال باشد."
+    )
+    parsed = extract_extra_context(rich_note, use_llm=False)
+    ov = parsed.to_overrides_dict()
+    assert ov["architecture_flavor"] == "کندویی غیر رمزنگاری‌شده"
+    assert ov["active_workers"] == 2
+    assert ov["target_rpm"] == 300.0
+    assert ov["sla_p95_ms"] == 2000.0
+    assert ov["interactive_approval"] is False
+    assert ov["issue_iid"] == 504
+    assert ov["project_id"] == "group/sub/qc"
+    assert ov["previous_rpm"] == 78.3
+    assert ov["remote_media_dir"] == "~/k6_data/speaking"
+    assert ov["upload_grafana_to_gitlab"] is True
+    assert parsed.describe_persian()
+
+    monkeypatch.setattr("src.graph.workflow.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("src.web.app.PROJECT_ROOT", tmp_path)
+
+    def _factory(saver):
+        return build_stress_test_graph(
+            checkpointer=saver,
+            probe_fn=lambda url, host, port, resolve_ip: VMConnectivityResult(status="CONNECTED"),
+            discovery_fn=lambda st: (200, {"status": 200}, ""),
+        )
+
+    web_app = create_app(db_path=tmp_path / "qa_panel.db", graph_factory=_factory)
+    client = TestClient(web_app)
+
+    qa = client.get("/api/config/qa_schema")
+    assert qa.status_code == 200
+    steps = qa.json()["steps"]
+    assert len(steps) == 5
+    assert all("options" in s and s["options"] for s in steps)
+
+    interp = client.post(
+        "/api/config/interpret",
+        json={
+            "service_name": "lipReading",
+            "curl_command": "curl --location 'http://service.internal.example.com/lipReading' --form 'video=@\"v.mp4\"'",
+            "free_text": "تعداد ورکرهای فعال 2 ورکر است",
+            "qa_answers": [
+                {"step_id": "sla_rate", "question": "نرخ هدف", "answer": "نرخ هدف 300 RPM و حد مجاز SLA برابر 2 ثانیه است"},
+                {"step_id": "monitoring_hitl", "question": "گرافانا", "answer": "گرافانا ندارد (بدون گرافانا)"},
+            ],
+            "use_llm": False,
+        },
+    )
+    assert interp.status_code == 200
+    idata = interp.json()
+    assert idata["overrides"]["active_workers"] == 2
+    assert idata["overrides"]["target_rpm"] == 300.0
+    assert idata["overrides"]["sla_p95_ms"] == 2000.0
+    assert idata["overrides"]["skip_grafana"] is True
+    assert idata["curl_preview"]["valid"] is True
+    assert "video" in idata["curl_preview"]["file_fields"]
+
+    # Create a run and stage a grafana thumbnail to verify safe serving
+    start = client.post(
+        "/api/runs",
+        json={
+            "thread_id": "thumb-test",
+            "service_name": "lipReading",
+            "curl_command": "curl 'http://service.internal.example.com/lipReading'",
+            "execution_mode": "vm",
+            "cool_down_sec": 0.0,
+        },
+    )
+    assert start.status_code == 202
+    time.sleep(0.3)
+
+    up = client.post(
+        "/api/runs/thumb-test/grafana",
+        data={"bucket": "general", "notes": "", "auto_resume": "false"},
+        files=[("files", ("chart1.png", b"\x89PNG\r\n\x1a\n", "image/png"))],
+    )
+    assert up.status_code == 200
+    img_res = client.get("/api/runs/thumb-test/grafana/chart1.png")
+    assert img_res.status_code == 200
+    assert img_res.content.startswith(b"\x89PNG")
+    assert client.get("/api/runs/thumb-test/grafana/..%2F..%2F.env").status_code == 404
+
+    snap_res = client.get("/api/runs/thumb-test")
+    assert snap_res.status_code == 200
+    assert "grafana_panel_summary" in snap_res.json()
+    assert isinstance(snap_res.json()["grafana_panel_summary"]["remediations"], list)
+
 
 
 

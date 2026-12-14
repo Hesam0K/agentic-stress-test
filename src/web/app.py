@@ -11,15 +11,22 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from src.graph.workflow import PROJECT_ROOT, append_run_log, build_stress_test_graph, resolve_run_root
+from src.graph.workflow import (
+    PROJECT_ROOT,
+    append_run_log,
+    build_stress_test_graph,
+    extract_extra_context,
+    resolve_run_root,
+)
 from src.llm import load_llm_config
+from src.tools.curl_discovery import parse_curl
 from src.tools.gitlab_client import GitLabClient
-from src.tools.glfm_reporter import validate_glfm
+from src.tools.glfm_reporter import build_grafana_panel_summary, validate_glfm
 from src.tools.vm_runner import VMConfig, mask_sensitive_text, run_ssh_command
 
 
@@ -73,6 +80,80 @@ class PublishGitLabRequest(BaseModel):
     project_id: Optional[str] = None
     issue_iid: Optional[int] = None
     body_override: Optional[str] = None
+
+
+class InterpretConfigRequest(BaseModel):
+    """Payload to convert natural-language notes & interactive Q&A answers into test overrides."""
+
+    service_name: str = ""
+    curl_command: str = ""
+    execution_mode: str = "vm"
+    free_text: str = ""
+    qa_answers: List[Dict[str, Any]] = Field(default_factory=list)
+    use_llm: bool = True
+
+
+QA_CONFIG_STEPS: List[Dict[str, Any]] = [
+    {
+        "id": "arch_media",
+        "title": "بستر سرویس و محل فایل‌های تست",
+        "question": "سرویس روی چه بستری مستقر است و فایل‌های تست (ویدئو/صوت/تصویر) کجا قرار دارند؟",
+        "placeholder": "مثلاً: کندویی غیررمز است و فایل‌ها روی VM در ~/k6_data قرار دارند",
+        "options": [
+            {"label": "کندویی غیر رمزنگاری‌شده (Cando Unencrypted)", "value": "بستر سرویس کندویی غیر رمزنگاری‌شده است"},
+            {"label": "کندویی رمزنگاری‌شده (Cando Encrypted)", "value": "بستر سرویس کندویی رمزنگاری‌شده است"},
+            {"label": "بک مشترک (Cerebro)", "value": "بستر سرویس بک مشترک (Cerebro) است"},
+            {"label": "مسیر speaking روی VM", "value": "مسیر فایل‌های تست روی VM برابر ~/k6_faceVerification_cando/data/random_speaking_videos است"},
+            {"label": "مسیر manner روی VM", "value": "مسیر فایل‌های تست روی VM برابر ~/k6_faceVerification_cando/data/random_manner_videos است"},
+            {"label": "مسیر gesture روی VM", "value": "مسیر فایل‌های تست روی VM برابر ~/k6_faceVerification_cando/data/random_gesture_videos است"},
+        ],
+    },
+    {
+        "id": "sla_rate",
+        "title": "نرخ هدف و آستانه SLA",
+        "question": "نرخ هدف (RPM) و سقف مجاز زمان پاسخگویی (p95 SLA) چقدر است؟",
+        "placeholder": "مثلاً: نرخ هدف 300 RPM، SLA زیر 2 ثانیه و تایم‌اوت درخواست 90 ثانیه",
+        "options": [
+            {"label": "استاندارد سازمانی (200 RPM | SLA < 3s)", "value": "نرخ هدف 200 RPM و حد مجاز SLA برابر 3 ثانیه است"},
+            {"label": "سرویس پرترافیک (300 RPM | SLA < 3s)", "value": "نرخ هدف 300 RPM و حد مجاز SLA برابر 3 ثانیه است"},
+            {"label": "سرویس سریع (300 RPM | SLA < 2s)", "value": "نرخ هدف 300 RPM و حد مجاز SLA برابر 2 ثانیه است"},
+            {"label": "سرویس سنگین ویدئویی (Timeout 90s | Breakpoint 30s)", "value": "تایم اوت 90 ثانیه و نقطه شکست 30 ثانیه است"},
+        ],
+    },
+    {
+        "id": "monitoring_hitl",
+        "title": "پایش گرافانا و تایید مراحل سنگین",
+        "question": "آیا پایان آزمون نمودارهای گرافانا بررسی شود و پیش از سناریوهای سنگین تایید دستی بگیریم؟",
+        "placeholder": "مثلاً: گرافانا داریم اما تایید دستی بین مراحل خاموش باشد",
+        "options": [
+            {"label": "گرافانا فعال + توقف تایید دستی (پیشنهادی)", "value": "گرافانا فعال و تایید دستی روشن باشد"},
+            {"label": "گرافانا فعال + اجرای پیوسته بدون مکث", "value": "گرافانا فعال و تایید خودکار باشد"},
+            {"label": "بدون گرافانا (فقط تحلیل کلاینت k6)", "value": "گرافانا ندارد (بدون گرافانا)"},
+        ],
+    },
+    {
+        "id": "gitlab_baseline",
+        "title": "اتصال گیت‌لب و مقایسه با سابقه",
+        "question": "شماره ایشو یا لینک کامنت تست قبلی برای مقایسه وجود دارد؟",
+        "placeholder": "مثلاً: ایشو #504 در farashenasa/Authentication/QualityControl با نرخ قبلی 78.3 RPM",
+        "options": [
+            {"label": "گزارش محلی (بدون ثبت در گیت‌لب)", "value": "بدون نیاز به ارسال به گیت‌لب"},
+            {"label": "پروژه کنترل کیفیت + آپلود نمودار و بررسی GLFM", "value": "پروژه farashenasa/Authentication/QualityControl با آپلود گرافانا و بررسی GLFM"},
+        ],
+    },
+    {
+        "id": "infra_notes",
+        "title": "نکات زیرساختی و متفرقه",
+        "question": "نکته زیرساختی خاصی (تعداد ورکر، تعداد کانتینر یا تغییر اخیر سرور) برای تحلیل بهتر وجود دارد؟",
+        "placeholder": "مثلاً: سرویس با 8 کانتینر و 2 ورکر روی هر کانتینر (رم 8 گیگ) بالا آمده است",
+        "options": [
+            {"label": "4 ورکر فعال در هر کانتینر", "value": "تعداد ورکرهای فعال 4 ورکر است"},
+            {"label": "2 ورکر فعال در هر کانتینر", "value": "تعداد ورکرهای فعال 2 ورکر است"},
+            {"label": "خنک‌سازی سریع (30 ثانیه)", "value": "وقفه خنک‌سازی 30 ثانیه باشد"},
+            {"label": "نکته خاص دیگری ندارم", "value": ""},
+        ],
+    },
+]
 
 
 class RunManager:
@@ -175,6 +256,17 @@ class RunManager:
                 interrupts.append(getattr(intr, "value", intr))
 
         error_msg = str(vals.get("error_message") or worker_err or "")
+        history_list = vals.get("history") or []
+        last_metrics = (history_list[-1].get("metrics") or {}) if history_list else {}
+        graf_panel = build_grafana_panel_summary(
+            grafana_notes=vals.get("grafana_notes", ""),
+            grafana_resource_brief=vals.get("grafana_resource_brief", ""),
+            summary_metrics_dict=(vals.get("sustained_summary") or last_metrics),
+            error_message=error_msg,
+            sla_p95_ms=float(vals.get("sla_p95_ms", 3000.0)),
+            active_workers=vals.get("active_workers"),
+            skip_grafana=bool(vals.get("skip_grafana", False)),
+        )
         return {
             "thread_id": thread_id,
             "run_id": vals.get("run_id", thread_id),
@@ -183,6 +275,9 @@ class RunManager:
             "service_name": vals.get("service_name", ""),
             "architecture_flavor": vals.get("architecture_flavor", ""),
             "execution_mode": vals.get("execution_mode", "vm"),
+            "target_url": vals.get("target_url", ""),
+            "target_rpm": vals.get("target_rpm", 200.0),
+            "sla_p95_ms": vals.get("sla_p95_ms", 3000.0),
             "skip_grafana": bool(vals.get("skip_grafana", False)),
             "active_workers": vals.get("active_workers"),
             "infra_notes": vals.get("infra_notes", ""),
@@ -200,8 +295,10 @@ class RunManager:
             "candidate_rpm": vals.get("candidate_rpm"),
             "max_observed_rpm": vals.get("max_observed_rpm"),
             "sustained_summary": vals.get("sustained_summary") or {},
+            "grafana_window": vals.get("grafana_window", ""),
             "grafana_notes": vals.get("grafana_notes", ""),
             "grafana_resource_brief": vals.get("grafana_resource_brief", ""),
+            "grafana_panel_summary": graf_panel,
             "grafana_image_paths": vals.get("grafana_image_paths") or [],
             "grafana_images_by_test": vals.get("grafana_images_by_test") or {},
             "grafana_image_links_by_test": vals.get("grafana_image_links_by_test") or {},
@@ -437,6 +534,50 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, graph_factory: Any = None) -> Fa
             "llm": _check_llm(),
         }
 
+    @app.get("/api/config/qa_schema")
+    def get_qa_schema() -> Dict[str, Any]:
+        """Return interactive Q&A wizard steps with preset chips and free-text prompts."""
+        return {"steps": QA_CONFIG_STEPS}
+
+    @app.post("/api/config/interpret")
+    def interpret_config(req: InterpretConfigRequest) -> Dict[str, Any]:
+        """Interpret natural-language optional notes and Q&A answers into structured overrides."""
+        parts: List[str] = []
+        for item in req.qa_answers:
+            if not isinstance(item, dict):
+                continue
+            ans = str(item.get("answer") or "").strip()
+            q = str(item.get("question") or item.get("step_id") or "").strip()
+            if ans:
+                parts.append(f"{q}: {ans}" if q else ans)
+        if req.free_text.strip():
+            parts.append(req.free_text.strip())
+        combined = "\n".join(parts).strip()
+
+        extracted = extract_extra_context(combined, use_llm=req.use_llm) if combined else extract_extra_context("", use_llm=False)
+        curl_preview: Dict[str, Any] = {}
+        if req.curl_command.strip():
+            try:
+                parsed = parse_curl(req.curl_command)
+                curl_preview = {
+                    "valid": True,
+                    "method": parsed.method,
+                    "url": parsed.url,
+                    "host": parsed.host,
+                    "file_fields": list(parsed.file_fields.keys()),
+                    "form_fields": list(parsed.form_fields.keys()),
+                }
+            except Exception as exc:
+                curl_preview = {"valid": False, "error": str(exc)}
+
+        return {
+            "overrides": extracted.to_overrides_dict(),
+            "applied_labels": extracted.describe_persian(),
+            "analysis_summary": extracted.analysis_summary,
+            "extra_context": combined,
+            "curl_preview": curl_preview,
+        }
+
     @app.get("/api/runs/{thread_id}/logs")
     def get_run_logs(thread_id: str) -> Dict[str, Any]:
         try:
@@ -526,6 +667,18 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, graph_factory: Any = None) -> Fa
                 raise HTTPException(status_code=409, detail=str(exc))
 
         return {"thread_id": thread_id, "saved_paths": saved_paths, "grafana_images_by_test": by_test, "resumed": auto_resume}
+
+    @app.get("/api/runs/{thread_id}/grafana/{filename}")
+    def get_grafana_image(thread_id: str, filename: str) -> FileResponse:
+        """Serve an uploaded local Grafana image thumbnail safely from the run's grafana directory."""
+        try:
+            gdir = manager.get_grafana_dir(thread_id).resolve()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        target = (gdir / Path(filename).name).resolve()
+        if not target.is_relative_to(gdir) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Grafana image not found.")
+        return FileResponse(path=target)
 
     @app.post("/api/runs/{thread_id}/build_failure_report")
     def build_failure_report(thread_id: str) -> Dict[str, Any]:

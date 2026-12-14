@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from src.tools.gitlab_client import GitLabClient
 from src.tools.k6_analyzer import K6SummaryMetrics, SteppedAnalysisResult
@@ -194,7 +194,11 @@ class GLFMValidator:
         text = _process_tables_rtl(text)
         text = _upgrade_details_and_code_blocks(text)
 
-        # 7) Ensure blank lines around --- before/after ## 🎯 نتیجه‌گیری نهایی
+        # 7) Separate stuck </details>--- and remove consecutive duplicate --- lines
+        text = re.sub(r"</details>\s*---", "</details>\n\n---", text)
+        text = re.sub(r"(?m)(?:^---\s*$\n+){2,}", "---\n\n", text)
+
+        # 8) Ensure blank lines around --- before/after ## 🎯 نتیجه‌گیری نهایی
         text = re.sub(
             r"---\s*\n(## 🎯 نتیجه‌گیری نهایی[^\n]*)\n",
             r"---\n\n\1\n\n",
@@ -238,18 +242,17 @@ class GLFMValidator:
             issues.append("Security violation: unmasked API key/Bearer token detected.")
 
         for w_match in re.finditer(r"\{width=(\d+)\}", markdown_text):
-            if int(w_match.group(1)) > 200:
-                issues.append(f"Media width exceeds 200px: {w_match.group(0)}")
+            if int(w_match.group(1)) > 300:
+                issues.append(f"Media width exceeds 300px: {w_match.group(0)}")
 
-        # Structural line-by-line pass (outside code fences) for tables, <details>, <summary>, and <div align="center">
+        # Structural line-by-line pass (outside code fences) for tables, flat <details>, <summary>, and <div align="center">
         lines = markdown_text.splitlines()
         in_fence = False
         div_stack: List[str] = []
         details_depth = 0
         open_details = 0
         close_details = 0
-        center_has_image = False
-        center_saw_blank_after_img = False
+        prev_was_hr = False
 
         for idx, ln in enumerate(lines):
             stripped = ln.strip()
@@ -258,33 +261,27 @@ class GLFMValidator:
                 if not in_fence and details_depth > 0 and "ltr" not in div_stack:
                     issues.append(f"Line {idx + 1}: Fenced code block inside <details> must be wrapped in '<div dir=\"ltr\" align=\"left\">'.")
                 in_fence = not in_fence
+                prev_was_hr = False
                 continue
             if in_fence:
                 continue
 
-            if "<div" in low and "</div>" not in low:
-                kind = _classify_div(low)
-                div_stack.append(kind)
-                if kind == "center":
-                    center_has_image = False
-                    center_saw_blank_after_img = False
-            elif "</div>" in low and div_stack:
-                popped = div_stack.pop()
-                if popped == "center":
-                    center_has_image = False
-                    center_saw_blank_after_img = False
+            if stripped == "---":
+                if prev_was_hr:
+                    issues.append(f"Line {idx + 1}: Duplicate consecutive '---' separator detected.")
+                prev_was_hr = True
+            elif stripped:
+                prev_was_hr = False
 
-            if "center" in div_stack:
-                if "![" in stripped:
-                    if center_has_image and center_saw_blank_after_img:
-                        issues.append(f"Line {idx + 1}: Media items inside <div align=\"center\"> must not have blank lines between them.")
-                    center_has_image = True
-                    center_saw_blank_after_img = False
-                elif not stripped and center_has_image:
-                    center_saw_blank_after_img = True
+            if "<div" in low and "</div>" not in low:
+                div_stack.append(_classify_div(low))
+            elif "</div>" in low and div_stack:
+                div_stack.pop()
 
             if low.startswith("<details"):
                 open_details += 1
+                if details_depth >= 1:
+                    issues.append(f"Line {idx + 1}: Nested <details> tags are forbidden; keep all collapsible sections flat.")
                 if 'dir="rtl"' not in low or 'align="right"' not in low:
                     issues.append(f"Line {idx + 1}: <details> tag must include dir=\"rtl\" and align=\"right\".")
                 if details_depth == 0:
@@ -309,6 +306,8 @@ class GLFMValidator:
                 header_ln = lines[idx - 1] if idx > 0 else ""
                 if _PERSIAN_CHAR_RE.search(header_ln) and "rtl" not in div_stack:
                     issues.append(f"Line {idx + 1}: Persian Markdown table must be wrapped inside '<div dir=\"rtl\" align=\"right\">'.")
+                if details_depth == 0:
+                    issues.append(f"Line {idx + 1}: Detailed tables must be placed inside a collapsible <details> section, not bare in main body.")
 
         if open_details != close_details:
             issues.append(f"Unbalanced <details> tags: {open_details} opened vs {close_details} closed.")
@@ -391,20 +390,68 @@ def _render_console_fallback(m: K6SummaryMetrics) -> str:
     )
 
 
-def _render_sla_table(m: K6SummaryMetrics, heading_col: str = "سنجه زمانی") -> str:
-    expected_row = ""
+def _render_unified_k6_table(m: K6SummaryMetrics, sla_p95_ms: float = 3000.0, heading_col: str = "سنجه اندازه‌گیری‌شده") -> str:
+    """Render one cohesive k6 table (throughput/error, duration, expected_response:true, sending, waiting)."""
+    err_pct = m.error_rate * 100.0
+    ok_reqs = max(0, m.total_requests - m.failed_requests)
+    checks_total = m.checks_passed + m.checks_failed
+    checks_cell = (
+        f"`checks: {m.checks_passed}/{checks_total}` ({(m.checks_passed / checks_total) * 100.0:.2f}%)"
+        if checks_total > 0
+        else "`checks: -`"
+    )
+    status_cell = (
+        f"{{+موفق (dropped: {m.dropped_iterations})+}}"
+        if m.failed_requests == 0
+        else f"{{-توقف با {m.failed_requests} خطا-}}"
+    )
+    rows: List[str] = [
+        f"| **توان و نرخ خطا** | `{m.total_requests}` درخواست (`{ok_reqs}` موفق) | نرخ کل `{m.rpm:.2f} RPM` (`{m.rps:.2f}/s`) | نرخ خطا `{err_pct:.2f}%` | {checks_cell} | — | {status_cell} |",
+        f"| **کل زمان درخواست (`duration`)** | `{_fmt_sec(m.min_ms)}` | `{_fmt_sec(m.med_ms)}` | `{_fmt_sec(m.avg_ms)}` | `{_fmt_sec(m.p90_ms)}` | `{_fmt_sec(m.p95_ms)}` | `{_fmt_sec(m.max_ms)}` |",
+    ]
     if m.error_rate > 0 and m.expected_p95_ms > 0:
-        expected_row = (
-            f"\n| **پاسخ‌های موفق (`expected_response:true`)** | مقدار `{_fmt_sec(m.expected_min_ms)}` | مقدار `{_fmt_sec(m.expected_med_ms)}` | "
-            f"مقدار `{_fmt_sec(m.expected_avg_ms)}` | مقدار `{_fmt_sec(m.expected_p90_ms)}` | مقدار `{_fmt_sec(m.expected_p95_ms)}` | مقدار `{_fmt_sec(m.expected_max_ms)}` |"
+        sla_sec = sla_p95_ms / 1000.0
+        exp_badge = (
+            f"{{+رعایت آستانه زیر {sla_sec:g} ثانیه (بیشینه {_fmt_sec(m.expected_max_ms)})+}}"
+            if m.expected_p95_ms <= sla_p95_ms
+            else f"{{-نقض آستانه زیر {sla_sec:g} ثانیه (بیشینه {_fmt_sec(m.expected_max_ms)})-}}"
         )
+        rows.append(
+            f"| **پاسخ‌های موفق (`expected_response:true`)** | `{_fmt_sec(m.expected_min_ms)}` | `{_fmt_sec(m.expected_med_ms)}` | "
+            f"`{_fmt_sec(m.expected_avg_ms)}` | `{_fmt_sec(m.expected_p90_ms)}` | `{_fmt_sec(m.expected_p95_ms)}` | {exp_badge} |"
+        )
+    send_note = f"`{_fmt_sec(m.sending_max_ms)}` (شبکه سالم)" if m.sending_max_ms < 1000.0 else f"`{_fmt_sec(m.sending_max_ms)}`"
+    rows.append(
+        f"| **سهم آپلود شبکه (`sending`)** | `{_fmt_sec(m.sending_min_ms)}` | `{_fmt_sec(m.sending_med_ms)}` | "
+        f"`{_fmt_sec(m.sending_avg_ms)}` | `{_fmt_sec(m.sending_p90_ms)}` | `{_fmt_sec(m.sending_p95_ms)}` | {send_note} |"
+    )
+    rows.append(
+        f"| **سهم پردازش سرور (`waiting`)** | `{_fmt_sec(m.waiting_min_ms)}` | `{_fmt_sec(m.waiting_med_ms)}` | "
+        f"`{_fmt_sec(m.waiting_avg_ms)}` | `{_fmt_sec(m.waiting_p90_ms)}` | `{_fmt_sec(m.waiting_p95_ms)}` | `{_fmt_sec(m.waiting_max_ms)}` |"
+    )
     return f"""<div dir="rtl" align="right" style="text-align: right;">
 
-| {heading_col} | کمینه (`min`) | میانه (`med`) | میانگین (`avg`) | صدک ۹۰ (`p90`) | صدک ۹۵ (`p95`) | بیشینه (`max`) |
+| {heading_col} | کمینه / تعداد | میانه (`med`) | میانگین (`avg`) | صدک ۹۰ (`p90`) | صدک ۹۵ (`p95`) | بیشینه (`max`) / وضعیت |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **کل زمان درخواست (`duration`)** | مقدار `{_fmt_sec(m.min_ms)}` | مقدار `{_fmt_sec(m.med_ms)}` | مقدار `{_fmt_sec(m.avg_ms)}` | مقدار `{_fmt_sec(m.p90_ms)}` | مقدار `{_fmt_sec(m.p95_ms)}` | مقدار `{_fmt_sec(m.max_ms)}` |{expected_row}
-| **سهم آپلود شبکه (`sending`)** | مقدار `{_fmt_sec(m.sending_min_ms)}` | مقدار `{_fmt_sec(m.sending_med_ms)}` | مقدار `{_fmt_sec(m.sending_avg_ms)}` | مقدار `{_fmt_sec(m.sending_p90_ms)}` | مقدار `{_fmt_sec(m.sending_p95_ms)}` | مقدار `{_fmt_sec(m.sending_max_ms)}` |
-| **سهم پردازش سرور (`waiting`)** | مقدار `{_fmt_sec(m.waiting_min_ms)}` | مقدار `{_fmt_sec(m.waiting_med_ms)}` | مقدار `{_fmt_sec(m.waiting_avg_ms)}` | مقدار `{_fmt_sec(m.waiting_p90_ms)}` | مقدار `{_fmt_sec(m.waiting_p95_ms)}` | مقدار `{_fmt_sec(m.waiting_max_ms)}` |
+{chr(10).join(rows)}
+
+</div>"""
+
+
+def _render_failure_timeline_table(failure_timeline: List[Dict[str, str]]) -> str:
+    if not failure_timeline:
+        return ""
+    ev_rows = "\n".join(
+        f"| خطای {idx} (`{ev.get('time', '-')}`) | فایل `{ev.get('file', '-')}` | مدت `{ev.get('duration_ms', '-')}ms` | {{-کد {ev.get('status_code', '-')}-}} |"
+        for idx, ev in enumerate(failure_timeline, start=1)
+    )
+    return f"""
+
+<div dir="rtl" align="right" style="text-align: right;">
+
+| رویداد خطا | فایل ارسالی | مدت انتظار تا خطا | کد HTTP |
+| ---: | ---: | ---: | ---: |
+{ev_rows}
 
 </div>"""
 
@@ -416,8 +463,8 @@ def _render_stepped_details(stepped: Optional[SteppedAnalysisResult], wrap_hr: b
     for s in stepped.steps:
         sla_badge = "{+پاس+}" if s.sla_passed else "{-نقض SLA-}"
         rows.append(
-            f"| پله {s.step_index} (`{s.target_vus}` کاربر) | تعداد `{s.req_count}` | نرخ `{s.actual_rpm:.1f}` (`{s.actual_rps:.2f}/s`) | "
-            f"زمان `{_fmt_sec(s.avg_ms)}` | زمان `{_fmt_sec(s.p95_ms)}` | نرخ `{s.error_rate*100:.2f}%` | {sla_badge} |"
+            f"| پله {s.step_index} (`{s.target_vus}` کاربر) | `{s.req_count}` | `{s.actual_rpm:.1f}` (`{s.actual_rps:.2f}/s`) | "
+            f"`{_fmt_sec(s.avg_ms)}` | `{_fmt_sec(s.p95_ms)}` | `{s.error_rate*100:.2f}%` | {sla_badge} |"
         )
     stepped_rows = "\n".join(rows)
     hr = "\n---\n\n" if wrap_hr else "\n"
@@ -438,7 +485,14 @@ def _render_stepped_details(stepped: Optional[SteppedAnalysisResult], wrap_hr: b
 def _render_grafana_details(links: List[tuple[str, str]], summary_label: str, wrap_hr: bool = True) -> str:
     if not links:
         return ""
-    imgs = " ".join(f"![{alt}]({url}){{width=200}}" for alt, url in links)
+    if len(links) >= 3:
+        pairs: List[str] = []
+        for i in range(0, len(links), 2):
+            row_imgs = "\n".join(f"![{alt}]({url}){{width=300}}" for alt, url in links[i : i + 2])
+            pairs.append(row_imgs)
+        imgs_body = "\n\n".join(pairs)
+    else:
+        imgs_body = " ".join(f"![{alt}]({url}){{width=200}}" for alt, url in links)
     hr = "\n---\n\n" if wrap_hr else "\n"
     return f"""{hr}<details dir="rtl" align="right" style="text-align: right;">
 <summary dir="rtl" align="right" style="text-align: right;">{summary_label}</summary>
@@ -447,7 +501,7 @@ def _render_grafana_details(links: List[tuple[str, str]], summary_label: str, wr
 
 <div align="center">
 
-{imgs}
+{imgs_body}
 
 </div>
 
@@ -458,7 +512,7 @@ def _render_grafana_details(links: List[tuple[str, str]], summary_label: str, wr
 
 def _render_curl_details(curl_masked: str) -> str:
     return f"""<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">مشاهده کد دستوری نمونه درخواست ارسالی برای سرویس</summary>
+<summary dir="rtl" align="right" style="text-align: right;">کد دستوری فراخوانی سرویس — درخواست نمونه</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
 
@@ -473,6 +527,262 @@ def _render_curl_details(curl_masked: str) -> str:
 </div>
 
 </details>"""
+
+
+def _extract_pct_after(text: str, patterns: List[str]) -> str:
+    for pat in patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            return m.group(1)
+    return "—"
+
+
+def _parse_single_container_stats(name: str, chunk: str) -> Tuple[str, str, str, str, str]:
+    """Parse one container's metric snippet into a 5-column table tuple."""
+    cpu_avg = _extract_pct_after(chunk, [r"CPU[^|\n]{0,40}?میانگین\s*([\d.]+%)", r"میانگین\s*([\d.]+%)"])
+    cpu_max = _extract_pct_after(
+        chunk,
+        [
+            r"CPU[^|\n]{0,40}?(?:بیشینه|Max|تا)\s*([\d.]+%)",
+            r"([\d.]+%)\s*(?:\(|$|\|)",
+        ],
+    )
+    if cpu_avg == "—" and cpu_max == "—":
+        m_pair = re.search(r"CPU\s*(?:بین)?\s*[\d.]+%\s*(?:تا|/)\s*([\d.]+%)", chunk, flags=re.IGNORECASE)
+        if m_pair:
+            cpu_max = m_pair.group(1)
+    cpu_cell = f"`{cpu_avg}` / `{cpu_max}`" if cpu_avg != "—" else (f"فعال / `{cpu_max}`" if cpu_max != "—" else "—")
+
+    cg_max = _extract_pct_after(
+        chunk,
+        [
+            r"Cgroup\s*Memory[^|\n]{0,30}?(?:بیشینه|تا|Max)\s*([\d.]+%)",
+            r"Cgroup\s*Memory[^\d|\n]{0,20}([\d.]+%)",
+        ],
+    )
+    pm_max = _extract_pct_after(
+        chunk,
+        [
+            r"Process\s*Mem(?:ory)?[^|\n]{0,40}?(?:به|تا|بیشینه|Max)\s*([\d.]+%)",
+            r"Process\s*Mem(?:ory)?[^\d|\n]{0,20}([\d.]+%)",
+        ],
+    )
+    cg_cell = f"`{cg_max}`" if cg_max != "—" else "—"
+    pm_cell = f"`{pm_max}`" if pm_max != "—" else "—"
+
+    low_chunk = chunk.lower()
+    pm_num = float(pm_max.rstrip("%")) if pm_max != "—" else 0.0
+    m_status = re.search(r"وضعیت:\s*(.+)$", chunk)
+    if m_status:
+        raw_ev = m_status.group(1).strip().replace("`", "").replace("**", "")
+        ev_cell = f"{{-{raw_ev}-}}" if (pm_num >= 90.0 or any(k in low_chunk for k in ("اشباع", "افت", "سقوط", "هشدار", "oom", "بیکار"))) else f"{{+{raw_ev}+}}"
+    elif pm_num >= 90.0 or any(k in low_chunk for k in ("اشباع", "افت", "سقوط", "هشدار", "oom")):
+        ev_note = "اشباع رم و افت ناگهانی" if ("افت" in low_chunk or "سقوط" in low_chunk) else "اشباع یا هشدار حافظه"
+        ev_cell = f"{{-{ev_note}-}}"
+    elif "بیکار" in low_chunk:
+        ev_cell = "{-کانتینر بیکار بدون دریافت ترافیک-}"
+    else:
+        ev_cell = "{+مصرف متعادل و پایدار+}"
+
+    return (f"**کانتینر `{name}`**", cpu_cell, cg_cell, pm_cell, ev_cell)
+
+
+def _parse_grafana_resources(grafana_notes: str, grafana_resource_brief: str) -> Tuple[str, List[Tuple[str, str, str, str, str]]]:
+    """Separate concise 2-line Grafana prose summary from structured per-container table rows."""
+    lines = [ln.strip() for ln in (grafana_notes or "").splitlines() if ln.strip()]
+    rows: List[Tuple[str, str, str, str, str]] = []
+    prose_lines: List[str] = []
+
+    for ln in lines:
+        # Handle single container bullet: * **کانتینر lip-reading-1:** ... or - lip-reading-1: ...
+        m_single = re.match(
+            r"^(?:[-*]\s*)?(?:\*\*)?(?:مصرف\s+)?(?:کانتینر\s+)?([A-Za-z0-9_.-]+-\d+)\s*(?:\*\*\s*[:：]|[:：]\s*\*\*|[:：])\s*(.+)$",
+            ln,
+        )
+        if m_single:
+            rows.append(_parse_single_container_stats(m_single.group(1), m_single.group(2)))
+            continue
+
+        # Handle grouped bullet like "* **مصرف کانتینرهای lip-reading-5 تا lip-reading-8:** کانتینر ۵ (...)"
+        m_grp = re.match(
+            r"^(?:[-*]\s*)?(?:\*\*)?مصرف\s+کانتینرهای\s+([A-Za-z0-9_-]+?)(\d+)\s+تا\s+[A-Za-z0-9_-]+?(\d+)\s*(?:\*\*\s*[:：]|[:：]\s*\*\*|[:：])\s*(.+)$",
+            ln,
+        )
+        if m_grp:
+            prefix, start_n, end_n, rest = m_grp.group(1), int(m_grp.group(2)), int(m_grp.group(3)), m_grp.group(4)
+            parts = re.split(r"(?=کانتینر\s*[\d۰-۹]+)", rest)
+            matched_any = False
+            for part in parts:
+                m_sub = re.match(r"^کانتینر\s*([\d۰-۹]+)\s*(.+)$", part.strip().rstrip("،."))
+                if m_sub:
+                    idx_str = m_sub.group(1).translate(_PERSIAN_DIGITS_MAP)
+                    rows.append(_parse_single_container_stats(f"{prefix}{idx_str}", m_sub.group(2)))
+                    matched_any = True
+            if matched_any:
+                continue
+
+        # Drop redundant raw remediation / title lines when building body summary
+        clean_ln = re.sub(r"^(?:[-*]\s*)?(?:\*\*)?(?:اقدام\w*\s+اصلاحی[^:]*:|همبستگی\s+ریشه‌ای[^:]*:)\s*(?:\*\*)?", "", ln).strip()
+        if any(k in ln for k in ("کانتینرهای", "توازن بار", "متوازن", "بیکار", "CPU", "Memory", "اشباع")) and not ln.startswith("اقدام"):
+            prose_lines.append(re.sub(r"^[-*]\s*", "", ln))
+        elif clean_ln and len(prose_lines) < 2 and not ln.startswith("* **کانتینر"):
+            prose_lines.append(re.sub(r"^[-*]\s*", "", ln))
+
+    summary_text = (grafana_resource_brief or "").strip()
+    if not summary_text:
+        summary_text = " ".join(prose_lines[:2]).strip() or (grafana_notes or "داده‌های گرافانا دریافت و ثبت شد.").strip()
+    return summary_text, rows
+
+
+def _render_container_table_details(rows: List[Tuple[str, str, str, str, str]], grafana_window: str = "") -> str:
+    if not rows:
+        return ""
+    body_rows = "\n".join(f"| {c} | {cpu} | {cg} | {pm} | {st} |" for c, cpu, cg, pm, st in rows)
+    win_suffix = f" — بازه {grafana_window}" if grafana_window else " در گرافانا"
+    return f"""
+
+---
+
+<details dir="rtl" align="right" style="text-align: right;">
+<summary dir="rtl" align="right" style="text-align: right;">جدول وضعیت منابع {len(rows)} کانتینر{win_suffix}</summary>
+
+<div dir="rtl" align="right" style="text-align: right;">
+
+<div dir="rtl" align="right">
+
+| نام کانتینر | مصرف CPU (میانگین / بیشینه) | بیشینه رم Cgroup | بیشینه رم Process | وضعیت و رویداد ثبت‌شده |
+| ---: | ---: | ---: | ---: | ---: |
+{body_rows}
+
+</div>
+
+</div>
+
+</details>"""
+
+
+def _derive_evidence_based_remediations(
+    summary_run: K6SummaryMetrics,
+    grafana_notes: str,
+    error_message: str,
+    sla_p95_ms: float,
+    active_workers: Optional[int],
+    skip_grafana: bool,
+) -> List[str]:
+    """Generate concrete, non-contradictory recommendations grounded strictly in observed metrics & Grafana notes."""
+    recs: List[str] = []
+    notes_low = (grafana_notes or "").lower()
+
+    lb_balanced = any(k in notes_low for k in ("متوازن شده", "توازن بار", "رفع مشکل لودبالانسر", "به‌طور فعال ترافیک", "هر ۸ کانتینر"))
+    lb_broken = (not lb_balanced) and any(k in notes_low for k in ("عدم تقارن", "عدم توازن", "عملاً بیکار", "کاملاً بیکار", "فقط روی", "فقط به ۲ کانتینر"))
+    mem_saturated = any(k in notes_low for k in ("اشباع", "96.", "98.", "99.", "100.", "102.", "108.", "oom", "ریستارت", "سقوط ناگهانی"))
+
+    if lb_broken:
+        recs.append(
+            "**اصلاح توزیع بار در Load Balancer:** بر اساس نمودارهای گرافانا ترافیک فقط به بخشی از کانتینرها هدایت شده و سایر کانتینرها بیکار بوده‌اند؛ الگوریتم توزیع بار (`least_conn` / `round-robin` و رفع اتصال چسبنده `keep-alive`) بین تمام نمونه‌ها اصلاح شود."
+        )
+
+    if mem_saturated:
+        if active_workers and active_workers > 2:
+            target_w = max(1, active_workers // 2)
+            recs.append(
+                f"**کاهش تعداد ورکرها یا افزایش رم کانتینرها:** به‌دلیل اشباع `Process Memory` با `{active_workers}` ورکر فعال در هر کانتینر، تعداد ورکرها به `{target_w}` کاهش یابد یا رم کانتینرها به `12` تا `16 GiB` افزایش پیدا کند تا از کرش ورکر و خطای `502` جلوگیری شود."
+            )
+        else:
+            recs.append(
+                "**افزایش حافظه یا بهینه‌سازی مصرف رم ورکرها:** نمودارها اشباع حافظه فرآیند هم‌زمان با افت ناگهانی رم را نشان می‌دهند؛ سقف حافظه کانتینر افزایش داده شود یا همزمانی پردازش داخل هر ورکر محدودتر گردد."
+            )
+
+    eff_p95 = summary_run.expected_p95_ms if (summary_run.error_rate > 0 and summary_run.expected_p95_ms > 0) else summary_run.p95_ms
+    eff_avg = summary_run.expected_avg_ms if (summary_run.error_rate > 0 and summary_run.expected_avg_ms > 0) else summary_run.avg_ms
+    if eff_p95 > sla_p95_ms:
+        recs.append(
+            f"**بررسی زمان پاسخ تک‌درخواست (`SLA < {sla_p95_ms/1000.0:g}s`):** در درخواست‌های موفق میانگین `{_fmt_sec(eff_avg)}` و `p(95) = {_fmt_sec(eff_p95)}` ثبت شده است که پس از پایدارسازی حافظه و خطاهای `5xx` باید در آزمون بدون خطا بررسی گردد."
+        )
+
+    if not recs:
+        if summary_run.error_rate >= 0.01 or error_message:
+            if skip_grafana:
+                recs.append("**بررسی لاگ سرویس و گیت‌وی:** پایش گرافانا در این آزمون غیرفعال بوده است؛ لازم است لاگ کانتینرها و گیت‌وی در زمان خطاها بررسی و آزمون با گرافانای فعال تکرار شود.")
+            else:
+                recs.append("**رفع خطاهای `5xx` و بازبینی لاگ سرویس:** لاگ خطاهای سرویس هدف و گیت‌وی در بازه ثبت‌شده بررسی و پیش از تکرار آزمون فشار برطرف گردد.")
+        else:
+            recs.append("**آماده آزمون‌های نرخ بالاتر:** سرویس در محدوده بررسی‌شده پایدار بوده است؛ در گام بعد می‌توان ظرفیت حداکثری تا نرخ هدف محصول را پایش کرد.")
+
+    return recs
+
+
+def build_grafana_panel_summary(
+    grafana_notes: str,
+    grafana_resource_brief: str = "",
+    summary_metrics_dict: Optional[Dict[str, Any]] = None,
+    error_message: str = "",
+    sla_p95_ms: float = 3000.0,
+    active_workers: Optional[int] = None,
+    skip_grafana: bool = False,
+) -> Dict[str, Any]:
+    """Return structured summary, container rows, and grounded remediations for the Web Panel UI."""
+    if skip_grafana:
+        summary_text = "پایش گرافانا در این آزمون غیرفعال بوده و تحلیل صرفاً بر پایه سنجه‌های کلاینت k6 انجام شده است."
+        rows: List[Tuple[str, str, str, str, str]] = []
+    else:
+        summary_text, rows = _parse_grafana_resources(grafana_notes, grafana_resource_brief)
+
+    m_dict = summary_metrics_dict or {}
+    m_obj = K6SummaryMetrics(
+        total_requests=int(m_dict.get("total_requests", 0)),
+        failed_requests=int(m_dict.get("failed_requests", 0)),
+        error_rate=float(m_dict.get("error_rate", 0.0)),
+        rps=float(m_dict.get("rps", 0.0)),
+        rpm=float(m_dict.get("rpm", 0.0)),
+        avg_ms=float(m_dict.get("avg_ms", 0.0)),
+        med_ms=float(m_dict.get("med_ms", 0.0)),
+        min_ms=float(m_dict.get("min_ms", 0.0)),
+        max_ms=float(m_dict.get("max_ms", 0.0)),
+        p90_ms=float(m_dict.get("p90_ms", 0.0)),
+        p95_ms=float(m_dict.get("p95_ms", 0.0)),
+        expected_avg_ms=float(m_dict.get("expected_avg_ms", 0.0)),
+        expected_p95_ms=float(m_dict.get("expected_p95_ms", 0.0)),
+    )
+    recs = _derive_evidence_based_remediations(
+        summary_run=m_obj,
+        grafana_notes=grafana_notes,
+        error_message=error_message,
+        sla_p95_ms=sla_p95_ms,
+        active_workers=active_workers,
+        skip_grafana=skip_grafana,
+    )
+    return {
+        "summary": summary_text,
+        "containers": [
+            {"container": c, "cpu": cpu, "cgroup_mem": cg, "process_mem": pm, "status": st}
+            for c, cpu, cg, pm, st in rows
+        ],
+        "remediations": recs,
+    }
+
+
+def _build_persian_warning_text(
+    summary_run: K6SummaryMetrics,
+    grafana_notes: str,
+    error_message: str,
+) -> str:
+    """Create a concise Persian operational root-cause sentence for > [!WARNING] without echoing raw English."""
+    notes_low = (grafana_notes or "").lower()
+    err_pct = summary_run.error_rate * 100.0
+    lb_balanced = any(k in notes_low for k in ("متوازن شده", "توازن بار", "رفع مشکل لودبالانسر", "به‌طور فعال ترافیک", "هر ۸ کانتینر"))
+    mem_saturated = any(k in notes_low for k in ("اشباع", "96.", "98.", "99.", "100.", "102.", "108.", "oom", "ریستارت", "سقوط ناگهانی"))
+
+    if lb_balanced and mem_saturated:
+        return (
+            f"مشکل توزیع بار بین کانتینرها برطرف شده است، اما اشباع حافظه فرآیند منجر به ریستارت ورکرها و بروز "
+            f"نرخ خطای {err_pct:.2f} درصد (HTTP 502) گردید."
+        )
+    if mem_saturated:
+        return f"اشباع حافظه فرآیند در کانتینرها هم‌زمان با {summary_run.failed_requests} خطا ({err_pct:.2f} درصد) باعث توقف خودکار آزمون شد."
+    if error_message and not re.search(r"[A-Za-z]{4,}", error_message):
+        return error_message.replace("`", "").replace("**", "")
+    return f"آزمون به‌دلیل عبور از حد مجاز خطا ({err_pct:.2f} درصد | {summary_run.failed_requests} خطا از {summary_run.total_requests} درخواست) پیش از تکمیل چرخه متوقف شد."
 
 
 def _build_common_summary_context(
@@ -506,6 +816,16 @@ def _build_common_summary_context(
     if stepped and stepped.max_observed_rpm > 0:
         plateau_note = f" (اوج اشباع در آزمون پله‌ای برابر با `{stepped.max_observed_rpm:.1f} RPM` معادل `{stepped.max_observed_rpm/60.0:.2f} req/s` ثبت شد)"
 
+    comparison_inline = ""
+    comparison_line = ""
+    if previous_note_url and previous_rpm:
+        delta_pct = ((summary_run.rpm - previous_rpm) / previous_rpm) * 100.0
+        comparison_inline = f"؛ در مقایسه با سابقه قبلی در [**این کامنت**]({previous_note_url}) (`{previous_rpm:.1f} RPM`) تغییر `{-abs(delta_pct):.1f}%` ثبت شد" if delta_pct < 0 else f"؛ در مقایسه با سابقه قبلی در [**این کامنت**]({previous_note_url}) (`{previous_rpm:.1f} RPM`) تغییر `{+delta_pct:+.1f}%` ثبت شد"
+        comparison_line = (
+            f"* **مقایسه با سوابق قبلی:** در [**این کامنت**]({previous_note_url}) نرخ قبلی "
+            f"`{previous_rpm:.1f} RPM` ثبت شده بود که در آزمون فعلی تغییر `{delta_pct:+.1f}%` مشاهده می‌شود.\n"
+        )
+
     if summary_run.error_rate < 0.01 and status != "BLOCKED":
         sustained_bullet = (
             f"* **نرخ پایدار سرویس با منابع کنونی:** {{+{rpm_str} RPM معادل {rps_str} req/s+}} "
@@ -513,54 +833,37 @@ def _build_common_summary_context(
             f"{'نرخ هدف محصول محقق گردید.' if target_met else f'نرخ هدف ({target_rpm:.0f} RPM) با حفظ SLA هنوز محقق نشده است.'}"
         )
     else:
-        reason_clean = (error_message or "خطا یا ناپایداری در مراحل آزمون").replace("`", "").replace("**", "")
+        ok_reqs = max(0, summary_run.total_requests - summary_run.failed_requests)
         sustained_bullet = (
-            f"* **نرخ پایدار سرویس با منابع کنونی:** در سطح `{rpm_str} RPM` (`{rps_str} req/s`) "
-            f"{{-نرخ خطای {err_pct:.2f} درصد و توقف به دلیل {reason_clean}-}}؛ پایداری بدون خطا تایید نگردید."
+            f"* **توان گذردهی و خطا:** آزمون با {{-نرخ خطای {err_pct:.2f} درصد ({summary_run.failed_requests} خطا از {summary_run.total_requests} درخواست) و قطع خودکار-}} متوقف شد و توان ثبت‌شده `{rpm_str} RPM` (`{rps_str} req/s`، `{ok_reqs}` درخواست موفق) بود{comparison_inline}."
         )
 
-    p95_badge = f"{{+{p95_str}+}}" if eff_p95_ms <= sla_p95_ms else f"{{-{p95_str}-}}"
+    sla_sec = sla_p95_ms / 1000.0
+    p95_badge = (
+        f"{{+{p95_str} (رعایت آستانه زیر {sla_sec:g} ثانیه)+}}"
+        if eff_p95_ms <= sla_p95_ms
+        else f"{{-نقض آستانه زیر {sla_sec:g} ثانیه ({p95_str})-}}"
+    )
     ok_scope = " (درخواست‌های موفق `expected_response:true`)" if (summary_run.error_rate > 0 and summary_run.expected_p95_ms > 0) else ""
     latency_bullet = (
-        f"* **زمان پاسخگویی تحت این فشار{ok_scope}:** میانگین `avg = {avg_str}`، میانه `med = {med_str}` و صدک ۹۵ برابر با {p95_badge} ثبت گردید."
+        f"* **زمان پاسخگویی و آستانه SLA{ok_scope}:** میانگین `avg = {avg_str}`، میانه `med = {med_str}` و صدک ۹۵ برابر با {p95_badge} ثبت گردید."
     )
 
     if stepped and stepped.steps:
         if stepped.candidate_rpm and stepped.candidate_rpm > 0:
             cand_rps = stepped.candidate_rpm / 60.0
             sla_limit_bullet = (
-                f"* **حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد (`p95 < {sla_p95_ms/1000.0:.1f}s`):** "
+                f"* **حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد (`p95 < {sla_sec:.1f}s`):** "
                 f"{{+{stepped.candidate_rpm:.1f} RPM معادل {cand_rps:.2f} req/s+}} (پله `{stepped.candidate_vus}` کاربر)."
             )
         else:
             first_p95 = _fmt_sec(stepped.steps[0].p95_ms)
             sla_limit_bullet = (
-                f"* **حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد (`p95 < {sla_p95_ms/1000.0:.1f}s`):** "
+                f"* **حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد (`p95 < {sla_sec:.1f}s`):** "
                 f"{{-0 req/s (نقض SLA در تمام پله‌ها حتی از پله 1 کاربر با صدک ۹۵ برابر {first_p95})-}}."
             )
-    elif passed_sla:
-        sla_limit_bullet = (
-            f"* **حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد (`p95 < {sla_p95_ms/1000.0:.1f}s`):** "
-            f"{{+{rpm_str} RPM معادل {rps_str} req/s+}} با رعایت کامل SLA تایید شد."
-        )
     else:
-        sla_limit_bullet = (
-            f"* **حداکثر نرخ خدمات‌رسانی قبل از نقض استاندارد (`p95 < {sla_p95_ms/1000.0:.1f}s`):** "
-            f"{{-تحت این فشار استاندارد زیر {sla_p95_ms/1000.0:.1f} ثانیه رعایت نشد (صدک ۹۵ برابر {p95_str})-}}."
-        )
-
-    comparison_clause = ""
-    comparison_line = ""
-    if previous_note_url and previous_rpm:
-        delta_pct = ((summary_run.rpm - previous_rpm) / previous_rpm) * 100.0
-        comparison_clause = (
-            f" در مقایسه با سابقه قبلی در [**این کامنت**]({previous_note_url}) (`{previous_rpm:.1f} RPM`)، تغییر `{delta_pct:+.1f}%` ثبت شده است."
-        )
-        sla_limit_bullet += comparison_clause
-        comparison_line = (
-            f"* **مقایسه با سوابق قبلی:** در [**این کامنت**]({previous_note_url}) نرخ قبلی "
-            f"`{previous_rpm:.1f} RPM` ثبت شده بود که در آزمون فعلی تغییر `{delta_pct:+.1f}%` مشاهده می‌شود.\n"
-        )
+        sla_limit_bullet = ""
 
     infra_summary_bits: List[str] = []
     if active_workers is not None:
@@ -575,13 +878,13 @@ def _build_common_summary_context(
 
     if skip_grafana:
         resource_summary_text = "پایش گرافانا در این آزمون غیرفعال بوده و تحلیل صرفاً بر پایه سنجه‌های کلاینت k6 انجام شده است."
-        if infra_summary_bits:
-            resource_summary_text += f" (مشخصات ثبت‌شده: {', '.join(infra_summary_bits)})"
+        container_rows: List[Tuple[str, str, str, str, str]] = []
     else:
-        resource_summary_text = (grafana_resource_brief or grafana_notes).strip()
+        resource_summary_text, container_rows = _parse_grafana_resources(grafana_notes, grafana_resource_brief)
 
-    resource_bullet = f"* **وضعیت منابع و یافته‌های گرافانا:** {resource_summary_text}"
-    exec_summary = "\n".join([sustained_bullet, latency_bullet, sla_limit_bullet, resource_bullet])
+    resource_bullet = f"* **وضعیت منابع و علت ریشه‌ای (Grafana):** {resource_summary_text}"
+    exec_bullets = [b for b in [sustained_bullet, latency_bullet, sla_limit_bullet, resource_bullet] if b]
+    exec_summary = "\n".join(exec_bullets)
 
     return {
         "err_pct": err_pct,
@@ -596,6 +899,7 @@ def _build_common_summary_context(
         "infra_line": infra_line,
         "comparison_line": comparison_line,
         "resource_summary_text": resource_summary_text,
+        "container_rows": container_rows,
     }
 
 
@@ -636,7 +940,7 @@ def build_single_test_report(
     active_workers: Optional[int] = None,
     infra_notes: str = "",
 ) -> str:
-    """Template (A): Focused single-scenario stress/load report (Smoke / Constant / Arrival-Rate / Stepped)."""
+    """Template (A): Focused single-scenario stress/load report with flat collapsible tables."""
     ctx = _build_common_summary_context(
         summary_run=summary_run,
         stepped=stepped,
@@ -666,13 +970,16 @@ def build_single_test_report(
     )
     precheck_line = _render_precheck_line(precheck_runs)
     stepped_section = _render_stepped_details(item_stepped)
+    container_details = "" if skip_grafana else _render_container_table_details(ctx["container_rows"])
     media_block = "" if skip_grafana else _render_grafana_details(
         item_links,
-        "مشاهده نمودارهای مانیتورینگ گرافانا برای کانتینرها",
+        "نمودارهای مانیتورینگ گرافانا برای کانتینرها",
     )
+    recs = _derive_evidence_based_remediations(item_metrics, grafana_notes, "", sla_p95_ms, active_workers, skip_grafana)
+    recs_block = "\n".join(f"{i}. {r}" for i, r in enumerate(recs, start=1))
     title_suffix = f" — {main_item.title}" if (main_item and main_item.title) else ""
 
-    draft = f"""# ⚡ گزارش تست فشار سرویس هوش {service_name} ({architecture_flavor}{title_suffix})
+    draft = f"""# 📊 گزارش تست فشار سرویس هوش {service_name} ({architecture_flavor}{title_suffix})
 
 پیرو آزمون‌های کنترل کیفیت، نتایج ارزیابی کارایی و فشار سرویس در ادامه گزارش می‌گردد:
 
@@ -688,19 +995,19 @@ def build_single_test_report(
 
 ---
 
-## 📋 مشخصات آزمون
+## 📋 مشخصات آزمون و خلاصه سنجه‌های `k6`
 
-* **هدف آزمون:** سنجش پایداری و تعیین حداکثر نرخ گذردهی با حفظ SLA (`p95 < {sla_p95_ms/1000.0:.1f}s` و خطای زیر ۱٪؛ نرخ هدف `{target_rpm:.0f} RPM`)
-* **اندپوینت هدف:** `{target_url}`
-* **زمان اجرا:** {time_win}
-* **اسکریپت اجراشده:** `{script_name}`
-{ctx['infra_line']}{precheck_line}
+* **هدف و بازه اجرا:** سنجش پایداری با حفظ SLA (`p95 < {sla_p95_ms/1000.0:g}s` و خطای زیر ۱٪؛ نرخ هدف `{target_rpm:.0f} RPM`) | اجرا در {time_win}
+* **پیکربندی و اسکریپت:** `{target_url}` | اسکریپت `{script_name}`
+{ctx['infra_line']}{precheck_line}{ctx['comparison_line']}
 ---
 
 <details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">مشاهده خروجی تمیز ترمینال و سنجه‌های نهایی آزمون</summary>
+<summary dir="rtl" align="right" style="text-align: right;">جدول آمار سنجه‌های k6 و خروجی کامل کنسول آزمون</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
+
+{_render_unified_k6_table(item_metrics, sla_p95_ms=sla_p95_ms)}
 
 <div dir="ltr" align="left">
 
@@ -716,20 +1023,15 @@ def build_single_test_report(
 
 ---
 
-#### 📈 تحلیل تروپوت (`Throughput`)
+#### 🖥️ تحلیل منابع و وضعیت کانتینرها (`Grafana`)
 
-* **کل درخواست‌ها و نرخ خطا:** مجموعاً `{item_metrics.total_requests}` درخواست با نرخ خطای `{item_metrics.error_rate*100:.2f}%` (`{item_metrics.failed_requests}` خطا) پردازش شد.
-* **توان گذردهی پایدار:** نرخ میانگین برابر با `{item_metrics.rpm:.2f} RPM` معادل `{item_metrics.rps:.2f} req/s` ثبت گردید (`dropped_iterations = {item_metrics.dropped_iterations}`).
-{ctx['comparison_line']}
-#### ⏱️ بررسی زمان پاسخگویی و آستانه‌های کیفی (`SLA`)
-
-{_render_sla_table(item_metrics)}{media_block}
+{ctx['resource_summary_text']}{container_details}{media_block}
 
 ---
 
-#### 🖥️ تحلیل وضعیت منابع سرور (`CPU` و حافظه)
+#### 🛠️ اقدامات اصلاحی پیشنهادی
 
-* **گزارش مانیتورینگ گرافانا:** {ctx['resource_summary_text'] if skip_grafana else grafana_notes}
+{recs_block}
 
 {DEFAULT_TAG_FOOTER}
 """
@@ -758,7 +1060,7 @@ def build_master_suite_report(
     active_workers: Optional[int] = None,
     infra_notes: str = "",
 ) -> str:
-    """Template (B): Multi-phase Master Report with ASCII narrative steps, RTL matrix table, and Nested <details>."""
+    """Template (B): Multi-phase Master Report using flat <details> sections (no nested details, no bare tables)."""
     items = [t for t in (test_runs or []) if t.metrics]
     ctx = _build_common_summary_context(
         summary_run=summary_run,
@@ -777,7 +1079,7 @@ def build_master_suite_report(
 
     narrative_lines: List[str] = []
     summary_rows: List[str] = []
-    nested_blocks: List[str] = []
+    flat_detail_blocks: List[str] = []
 
     for idx, item in enumerate(items, start=1):
         m = item.metrics
@@ -790,7 +1092,7 @@ def build_master_suite_report(
             if (item.started_at and item.ended_at)
             else (f"`{item.started_at}`" if item.started_at else f"`{execution_timestamp}`")
         )
-        rate_col = f"نرخ `{m.rpm:.2f} RPM` (`{m.rps:.2f}/s`)"
+        rate_col = f"`{m.rpm:.2f} RPM` (`{m.rps:.2f}/s`)"
         if item.stepped and item.stepped.max_observed_rpm > 0:
             rate_col = f"اوج `{item.stepped.max_observed_rpm:.1f} RPM` (`{item.stepped.max_observed_rpm/60.0:.2f}/s`)"
 
@@ -799,35 +1101,20 @@ def build_master_suite_report(
             f"توان `{m.rpm:.2f} RPM` (`{m.rps:.2f} req/s`) و صدک ۹۵ برابر `{_fmt_sec(m.p95_ms)}` ثبت شد."
         )
         summary_rows.append(
-            f"| **{item.title}** | {time_win} | تعداد `{m.total_requests}` | نرخ `{item_err_pct:.2f}%` | "
-            f"{rate_col} | زمان `{_fmt_sec(m.avg_ms)}` | زمان `{_fmt_sec(m.p95_ms)}` | زمان `{_fmt_sec(m.max_ms)}` | {sla_badge} |"
+            f"| **{item.title}** | {time_win} | `{m.total_requests}` | `{item_err_pct:.2f}%` | "
+            f"{rate_col} | `{_fmt_sec(m.avg_ms)}` | `{_fmt_sec(m.p95_ms)}` | `{_fmt_sec(m.max_ms)}` | {sla_badge} |"
         )
 
         console_body = (item.console_tail or "").strip() or _render_console_fallback(m)
-        stepped_block = _render_stepped_details(item.stepped, wrap_hr=False)
-        grafana_block = "" if skip_grafana else _render_grafana_details(
-            item.grafana_image_links,
-            "مشاهده نمودارهای مانیتورینگ گرافانا برای این آزمون",
-            wrap_hr=False,
-        )
         extra_bullet = f"\n* **نکته تکمیلی آزمون:** {item.extra_note}" if item.extra_note else ""
-
-        nested_blocks.append(f"""<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title} با وضعیت گزارش‌شده</summary>
-
-<div dir="rtl" align="right" style="text-align: right;">
-
-### آزمون {idx} — {item.title}
-
-* **زمان شروع و پایان اجرا:** {time_win}
-* **تروپوت و بررسی‌های منطقی:** `{m.total_requests}` درخواست با نرخ `{m.rpm:.2f} RPM` معادل `{m.rps:.2f} req/s`، نرخ خطای `{item_err_pct:.2f}%` و `dropped_iterations = {m.dropped_iterations}`{extra_bullet}
-
-{_render_sla_table(m, f"سنجه زمانی (آزمون {idx})")}
-
-<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">مشاهده خروجی تمیز ترمینال آزمون {idx} در گزارش</summary>
+        flat_detail_blocks.append(f"""<details dir="rtl" align="right" style="text-align: right;">
+<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title} و خروجی کامل کنسول</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
+
+* **زمان شروع و پایان اجرا:** {time_win}{extra_bullet}
+
+{_render_unified_k6_table(m, sla_p95_ms=sla_p95_ms, heading_col=f"سنجه آزمون {idx}")}
 
 <div dir="ltr" align="left">
 
@@ -839,28 +1126,51 @@ def build_master_suite_report(
 
 </div>
 
-</details>
-{stepped_block}{grafana_block}
+</details>""")
+        if item.stepped and item.stepped.steps:
+            flat_detail_blocks.append(_render_stepped_details(item.stepped, wrap_hr=False))
+        if not skip_grafana and item.grafana_image_links:
+            flat_detail_blocks.append(
+                _render_grafana_details(item.grafana_image_links, f"نمودارهای گرافانا برای آزمون {idx}", wrap_hr=False)
+            )
+
+    matrix_details = ""
+    if summary_rows:
+        matrix_details = f"""---
+
+<details dir="rtl" align="right" style="text-align: right;">
+<summary dir="rtl" align="right" style="text-align: right;">جدول ماتریس مقایسه مراحل آزمون فشار</summary>
+
+<div dir="rtl" align="right" style="text-align: right;">
+
+| آزمون | زمان شروع و پایان | کل درخواست | نرخ خطا | توان (`RPM` / `req/s`) | میانگین (`avg`) | صدک ۹۵ (`p95`) | بیشینه (`max`) | وضعیت SLA |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+{chr(10).join(summary_rows)}
 
 </div>
 
-</details>""")
+</details>"""
 
     attached_urls = {url for item in items for _, url in item.grafana_image_links}
     unattached_links = [(alt, url) for alt, url in (grafana_image_links or []) if url not in attached_urls]
     shared_media = "" if skip_grafana else _render_grafana_details(
         unattached_links,
-        "مشاهده سایر نمودارهای مانیتورینگ گرافانا برای کانتینرها",
+        "نمودارهای مانیتورینگ گرافانا برای کانتینرها",
     )
+    container_details = "" if skip_grafana else _render_container_table_details(ctx["container_rows"])
 
     sla_callout = ""
     if not ctx["passed_sla"]:
         sla_callout = (
-            f"\n> [!WARNING]\n>\n\n> **هشدار عبور از مرز تاخیر استاندارد:** "
-            f"{{-در فشار اعمال‌شده صدک ۹۵ زمان پاسخگویی به {ctx['p95_str']} رسید و بالاتر از سقف مجاز {sla_p95_ms/1000.0:.1f} ثانیه ثبت شد-}}\n"
+            f"\n\n> [!WARNING]\n>\n\n> **هشدار عبور از مرز تاخیر استاندارد:** "
+            f"{{-در فشار اعمال‌شده صدک ۹۵ زمان پاسخگویی به {ctx['p95_str']} رسید و بالاتر از سقف مجاز {sla_p95_ms/1000.0:g} ثانیه ثبت شد-}}\n"
         )
 
-    draft = f"""# ⚡ گزارش جامع تست‌های فشار سرویس هوش {service_name} ({architecture_flavor})
+    recs = _derive_evidence_based_remediations(summary_run, grafana_notes, "", sla_p95_ms, active_workers, skip_grafana)
+    recs_block = "\n".join(f"{i}. {r}" for i, r in enumerate(recs, start=1))
+    details_chain = ("\n\n---\n\n".join(flat_detail_blocks)) if flat_detail_blocks else ""
+
+    draft = f"""# 📊 گزارش جامع تست‌های فشار سرویس هوش {service_name} ({architecture_flavor})
 
 پیرو آزمون‌های تطبیقی کنترل کیفیت در مراحل متوالی، نتایج ارزیابی کارایی، سقف توان و پایداری سرویس در ادامه گزارش می‌گردد:
 
@@ -876,45 +1186,31 @@ def build_master_suite_report(
 
 ---
 
-## 📊 مشخصات و خلاصه روند آزمون‌های انجام‌شده
+## 📋 مشخصات و خلاصه روند آزمون‌های انجام‌شده
 
-* **هدف آزمون:** سنجش پایداری و تعیین حداکثر نرخ گذردهی با حفظ SLA (`p95 < {sla_p95_ms/1000.0:.1f}s` و خطای زیر ۱٪؛ نرخ هدف `{target_rpm:.0f} RPM`)
-* **اندپوینت هدف:** `{target_url}`
-* **دوره زمانی گزارش و اسکریپت:** `{execution_timestamp}` | `{script_name}`
+* **هدف و نرخ هدف:** سنجش پایداری و تعیین حداکثر نرخ گذردهی با حفظ SLA (`p95 < {sla_p95_ms/1000.0:g}s` و خطای زیر ۱٪؛ نرخ هدف `{target_rpm:.0f} RPM`)
+* **اندپوینت و اسکریپت:** `{target_url}` | `{execution_timestamp}` | `{script_name}`
 {ctx['infra_line']}{precheck_line}{ctx['comparison_line']}
 {chr(10).join(narrative_lines)}
 
-<div dir="rtl" align="right" style="text-align: right;">
-
-| آزمون | زمان شروع و پایان | کل درخواست | نرخ خطا | توان (`RPM` / `req/s`) | میانگین (`avg`) | صدک ۹۵ (`p95`) | بیشینه (`max`) | وضعیت SLA |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-{chr(10).join(summary_rows)}
-
-</div>
+{matrix_details}
 
 ---
 
-## 📂 جزئیات کامل آزمون‌ها، جداول زمانی، خروجی ترمینال و گرافانا
+{details_chain}{shared_media}
 
 ---
 
-<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">مشاهده جزئیات تودرتو برای تمام آزمون‌های انجام‌شده و خروجی‌های ترمینال</summary>
+#### 🖥️ تحلیل منابع و وضعیت کانتینرها (`Grafana`)
 
-<div dir="rtl" align="right" style="text-align: right;">
-
-{chr(10).join(nested_blocks)}
-
-</div>
-
-</details>{shared_media}
+{ctx['resource_summary_text']}{container_details}{sla_callout}
 
 ---
 
-#### 🖥️ تحلیل وضعیت منابع سرور (`CPU` و حافظه)
+#### 🛠️ اقدامات اصلاحی پیشنهادی
 
-* **گزارش مانیتورینگ گرافانا:** {ctx['resource_summary_text'] if skip_grafana else grafana_notes}
-{sla_callout}
+{recs_block}
+
 {DEFAULT_TAG_FOOTER}
 """
     return GLFMValidator.sanitize(draft)
@@ -943,7 +1239,7 @@ def build_aborted_blocked_report(
     active_workers: Optional[int] = None,
     infra_notes: str = "",
 ) -> str:
-    """Template (C): Report for BLOCKED or early-aborted runs (abortOnFail / HTTP 5xx / probe failure)."""
+    """Template (C): Focused Aborted/Blocked report with flat collapsible tables and grounded remediations."""
     items = [t for t in (test_runs or []) if t.metrics] or [t for t in (precheck_runs or []) if t.metrics]
     ctx = _build_common_summary_context(
         summary_run=summary_run,
@@ -960,54 +1256,31 @@ def build_aborted_blocked_report(
         status="BLOCKED",
         error_message=error_message,
     )
-    clean_reason = (error_message or "توقف اضطراری در اجرای آزمون به دلیل نقض خطای مجاز یا کندی شدید").replace("`", "").replace("**", "")
 
-    rows: List[str] = []
-    detail_blocks: List[str] = []
-    for idx, item in enumerate(items, start=1):
-        m = item.metrics
-        assert m is not None
-        err_pct = m.error_rate * 100.0
-        time_win = (
-            f"`{item.started_at}` تا `{item.ended_at}`"
-            if (item.started_at and item.ended_at)
-            else (f"`{item.started_at}`" if item.started_at else f"`{execution_timestamp}`")
-        )
-        badge = "{+موفق+}" if (m.error_rate < 0.01 and m.p95_ms <= sla_p95_ms) else "{-خطا یا نقض SLA-}"
-        rows.append(
-            f"| **{item.title}** | {time_win} | تعداد `{m.total_requests}` | نرخ `{err_pct:.2f}%` | "
-            f"نرخ `{m.rpm:.2f} RPM` (`{m.rps:.2f}/s`) | زمان `{_fmt_sec(m.avg_ms)}` | زمان `{_fmt_sec(m.p95_ms)}` | {badge} |"
-        )
-        console_body = (item.console_tail or "").strip() or raw_console_tail.strip() or _render_console_fallback(m)
-        timeline_block = ""
-        if item.failure_timeline:
-            ev_rows = "\n".join(
-                f"| زمان `{ev.get('time', '-')}` | فایل `{ev.get('file', '-')}` | مدت `{ev.get('duration_ms', '-')}ms` | کد `{ev.get('status_code', '-')}` |"
-                for ev in item.failure_timeline
-            )
-            timeline_block = f"""
+    main_item = items[-1] if items else None
+    main_metrics = main_item.metrics if (main_item and main_item.metrics) else summary_run
+    time_win = (
+        f"`{main_item.started_at}` تا `{main_item.ended_at}`"
+        if (main_item and main_item.started_at and main_item.ended_at)
+        else (f"`{main_item.started_at}`" if (main_item and main_item.started_at) else f"`{execution_timestamp}`")
+    )
+    scenario_title = main_item.title if main_item else "آزمون متوقف‌شده"
+
+    precheck_bullet = _render_precheck_line(precheck_runs) if (test_runs and precheck_runs) else ""
+
+    flat_k6_sections: List[str] = []
+    if len(items) > 1:
+        for idx, item in enumerate(items, start=1):
+            m = item.metrics
+            assert m is not None
+            console_body = (item.console_tail or "").strip() or raw_console_tail.strip() or _render_console_fallback(m)
+            tl_block = _render_failure_timeline_table(item.failure_timeline)
+            flat_k6_sections.append(f"""<details dir="rtl" align="right" style="text-align: right;">
+<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title}، سنجه‌های k6 و کنسول</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
 
-| زمان رخداد | فایل ارسالی | مدت انتظار | کد HTTP |
-| ---: | ---: | ---: | ---: |
-{ev_rows}
-
-</div>"""
-        item_graf_block = "" if skip_grafana else _render_grafana_details(
-            item.grafana_image_links,
-            "مشاهده نمودارهای گرافانا همبسته با این مرحله",
-            wrap_hr=False,
-        )
-        detail_blocks.append(f"""<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title} و خروجی ترمینال ثبت‌شده</summary>
-
-<div dir="rtl" align="right" style="text-align: right;">
-
-* **زمان اجرا:** {time_win}
-* **نرخ و خطا:** `{m.total_requests}` درخواست، نرخ خطای `{err_pct:.2f}%`، توان `{m.rpm:.2f} RPM` (`{m.rps:.2f} req/s`)
-
-{_render_sla_table(m, f"سنجه زمانی (مرحله {idx})")}{timeline_block}
+{_render_unified_k6_table(m, sla_p95_ms=sla_p95_ms)}{tl_block}
 
 <div dir="ltr" align="left">
 
@@ -1016,23 +1289,26 @@ def build_aborted_blocked_report(
 ```
 
 </div>
-{item_graf_block}
 
 </div>
 
 </details>""")
-
-    if not rows:
-        fallback_console = raw_console_tail.strip() or _render_console_fallback(summary_run)
-        detail_blocks.append(f"""<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">مشاهده خروجی خام کنسول تا لحظه توقف</summary>
+    else:
+        console_body = (main_item.console_tail.strip() if main_item and main_item.console_tail else "") or raw_console_tail.strip() or _render_console_fallback(main_metrics)
+        tl_block = _render_failure_timeline_table(main_item.failure_timeline if main_item else [])
+        err_cnt = main_metrics.failed_requests
+        tl_hint = f"، زمان‌بندی {err_cnt} خطا" if tl_block else ""
+        flat_k6_sections.append(f"""<details dir="rtl" align="right" style="text-align: right;">
+<summary dir="rtl" align="right" style="text-align: right;">جدول آمار سنجه‌های k6{tl_hint} و خروجی کامل کنسول</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
+
+{_render_unified_k6_table(main_metrics, sla_p95_ms=sla_p95_ms)}{tl_block}
 
 <div dir="ltr" align="left">
 
 ```text
-{fallback_console}
+{console_body}
 ```
 
 </div>
@@ -1041,28 +1317,28 @@ def build_aborted_blocked_report(
 
 </details>""")
 
-    table_block = ""
-    if rows:
-        table_block = f"""
-<div dir="rtl" align="right" style="text-align: right;">
+    all_links: List[tuple[str, str]] = []
+    for item in items:
+        for pair in item.grafana_image_links:
+            if pair not in all_links:
+                all_links.append(pair)
+    for pair in (grafana_image_links or []):
+        if pair not in all_links:
+            all_links.append(pair)
 
-| مرحله | زمان اجرا | کل درخواست | نرخ خطا | توان (`RPM` / `req/s`) | میانگین (`avg`) | صدک ۹۵ (`p95`) | وضعیت |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-{chr(10).join(rows)}
-
-</div>
-"""
-
-    attached_urls = {url for item in items for _, url in item.grafana_image_links}
-    unattached_links = [(alt, url) for alt, url in (grafana_image_links or []) if url not in attached_urls]
+    container_details = "" if skip_grafana else _render_container_table_details(ctx["container_rows"])
     shared_media = "" if skip_grafana else _render_grafana_details(
-        unattached_links,
-        "مشاهده نمودارهای مانیتورینگ گرافانا در پنجره خطا",
+        all_links,
+        "نمودارهای گرافانای کانتینرها در پنجره خطا",
     )
 
-    draft = f"""# ⚠️ گزارش توقف و انسداد آزمون فشار سرویس هوش {service_name} ({architecture_flavor})
+    warning_text = _build_persian_warning_text(main_metrics, grafana_notes, error_message)
+    recs = _derive_evidence_based_remediations(main_metrics, grafana_notes, error_message, sla_p95_ms, active_workers, skip_grafana)
+    recs_block = "\n".join(f"{i}. {r}" for i, r in enumerate(recs, start=1))
 
-این آزمون تطبیقی به دلیل عبور از آستانه‌های حفاظتی خطا یا دریافت پاسخ نامعتبر از سرویس هدف متوقف شد و گزارش وضعیت تا لحظه توقف ارائه می‌گردد:
+    draft = f"""# 📊 گزارش توقف آزمون فشار سرویس هوش {service_name} ({architecture_flavor})
+
+این آزمون تطبیقی پس از بروز خطا و عبور از آستانه حفاظتی (`abortOnFail`) به‌صورت خودکار متوقف گردید تا تحلیل ریشه‌ای و وضعیت منابع مستند شود:
 
 ---
 
@@ -1072,46 +1348,35 @@ def build_aborted_blocked_report(
 
 ---
 
-> [!WARNING]
->
-
-> **علت توقف خودکار و هشدار پایداری:** {{-{clean_reason}-}}
-
----
-
 {_render_curl_details(curl_masked)}
 
 ---
 
-## 📋 مشخصات مراحل اجراشده تا لحظه توقف
+## 📋 مشخصات آزمون و خلاصه سنجه‌های `k6`
 
-* **هدف آزمون:** سنجش پایداری اولیه پیش از ورود به فشار سنگین (`p95 < {sla_p95_ms/1000.0:.1f}s` و خطای زیر ۱٪)
-* **اندپوینت هدف:** `{target_url}`
-* **زمان ثبت گزارش و اسکریپت:** `{execution_timestamp}` | `{script_name}`
-{ctx['infra_line']}{ctx['comparison_line']}{table_block}
+* **سناریو و بازه اجرا:** {scenario_title}، اجراشده در {time_win} (`SLA < {sla_p95_ms/1000.0:g}s`)
+* **پیکربندی و اسکریپت:** `{target_url}` | اسکریپت `{script_name}`
+{ctx['infra_line']}{precheck_bullet}{ctx['comparison_line']}
 ---
 
-## 📂 خروجی ترمینال و جزئیات مراحل اجراشده
-
----
-
-<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">مشاهده جزئیات مراحل اجراشده و خروجی تمیز ترمینال تا لحظه توقف</summary>
-
-<div dir="rtl" align="right" style="text-align: right;">
-
-{chr(10).join(detail_blocks)}
-
-</div>
-
-</details>{shared_media}
+{chr(10).join(["\n\n---\n\n".join(flat_k6_sections)])}
 
 ---
 
-#### 🖥️ تحلیل ریشه‌ای منابع گرافانا و گام پیشنهادی بعدی
+#### 🖥️ تحلیل منابع و وضعیت کانتینرها (`Grafana`)
 
-1. **تحلیل منابع و همبستگی گرافانا:** {ctx['resource_summary_text'] if skip_grafana else grafana_notes}
-2. **اقدام اصلاحی پیشنهادی:** بر اساس یافته‌های فوق، توزیع بار بین کانتینرها (`Load Balancing`)، سقف مصرف حافظه (`OOMKill`/ری‌استارت ورکرها) و خطای `5xx`/گیت‌وی بررسی و پیش از تکرار تست رفع گردد.
+{ctx['resource_summary_text']}{container_details}{shared_media}
+
+---
+
+> [!WARNING]
+>
+
+> **علت توقف خودکار و هشدار پایداری:** {{-{warning_text}-}}
+
+#### 🛠️ اقدامات اصلاحی پیشنهادی پیش از تست بعدی
+
+{recs_block}
 
 {DEFAULT_TAG_FOOTER}
 """

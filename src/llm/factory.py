@@ -22,7 +22,8 @@ class LLMConfig:
     base_url: Optional[str] = None
     supports_vision: bool = True
     temperature: Optional[float] = None
-    timeout: int = 60
+    timeout: int = 45
+    max_retries: int = 1
 
 
 def _parse_bool(value: Optional[str], default: bool) -> bool:
@@ -116,6 +117,11 @@ def load_llm_config(role: Optional[str] = None, temperature: Optional[float] = N
     )
     supports_vis = _parse_bool(vision_raw, default_vision)
 
+    timeout_raw = os.getenv("LLM_TIMEOUT", "").strip()
+    timeout_val = int(timeout_raw) if timeout_raw.isdigit() else 45
+    retries_raw = os.getenv("LLM_MAX_RETRIES", "").strip()
+    retries_val = int(retries_raw) if retries_raw.isdigit() else 1
+
     return LLMConfig(
         provider=provider,
         model=model,
@@ -123,6 +129,8 @@ def load_llm_config(role: Optional[str] = None, temperature: Optional[float] = N
         base_url=base_url,
         supports_vision=supports_vis,
         temperature=temperature,
+        timeout=timeout_val,
+        max_retries=retries_val,
     )
 
 
@@ -147,6 +155,7 @@ def get_llm(role: Optional[str] = None, temperature: Optional[float] = None) -> 
             "model": cfg.model,
             "google_api_key": cfg.api_key,
             "timeout": cfg.timeout,
+            "max_retries": cfg.max_retries,
         }
         if cfg.temperature is not None:
             kwargs["temperature"] = cfg.temperature
