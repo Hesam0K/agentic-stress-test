@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
 
@@ -275,11 +275,80 @@ def _history_entry(
         "summary_path": str(result.summary_path),
         "csv_path": str(result.csv_path) if result.csv_path else None,
         "console_tail": result.console_tail,
+        "failed_http_codes": list(result.failed_http_codes),
+        "failure_timeline": list(result.failure_timeline),
         "metrics": asdict(m) if m else None,
     }
     if extra:
         entry.update(extra)
     return entry
+
+
+def _compute_grafana_window(history: List[Dict[str, Any]], pad_minutes: int = 1) -> str:
+    """Compute recommended Grafana inspection window (earliest start - 1m to latest end + 1m)."""
+    starts: List[datetime] = []
+    ends: List[datetime] = []
+    for h in history:
+        for raw, bucket in ((h.get("started_at"), starts), (h.get("ended_at"), ends)):
+            if not raw:
+                continue
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    bucket.append(datetime.strptime(str(raw).strip(), fmt))
+                    break
+                except ValueError:
+                    continue
+    if starts and ends:
+        t0 = min(starts) - timedelta(minutes=pad_minutes)
+        t1 = max(ends) + timedelta(minutes=pad_minutes)
+        return f"{t0.strftime('%Y-%m-%d %H:%M:%S')} تا {t1.strftime('%Y-%m-%d %H:%M:%S')}"
+    raw_s = next((str(h.get("started_at")) for h in history if h.get("started_at")), "")
+    raw_e = next((str(h.get("ended_at")) for h in reversed(history) if h.get("ended_at")), "")
+    return f"{raw_s} تا {raw_e}".strip(" تا") if (raw_s or raw_e) else ""
+
+
+def _summarize_failures(history: List[Dict[str, Any]], limit: int = 8) -> str:
+    """Summarize failed HTTP events across history for Phase 6 Grafana correlation."""
+    lines: List[str] = []
+    for h in history:
+        for ev in h.get("failure_timeline") or []:
+            lines.append(
+                f"{ev.get('time', '-')} | file={ev.get('file', '-')} | HTTP {ev.get('status_code', '-')} | dur={ev.get('duration_ms', '-')}ms"
+            )
+            if len(lines) >= limit:
+                return "\n".join(lines)
+    return "\n".join(lines)
+
+
+class GrafanaDataProvider:
+    """Pluggable monitoring provider interface (manual screenshots today; Prometheus/Grafana API hook later)."""
+
+    mode: str = "manual_images"
+
+    def fetch_metrics(self, service_name: str, grafana_window: str) -> Optional[Dict[str, Any]]:
+        return None
+
+
+class PrometheusGrafanaProvider(GrafanaDataProvider):
+    """Future Prometheus/Grafana HTTP API adapter activated once PROMETHEUS_URL / GRAFANA_API_URL are set."""
+
+    mode: str = "prometheus_grafana_api"
+
+    def __init__(self, api_url: str, token: str = "") -> None:
+        self.api_url = api_url.rstrip("/")
+        self.token = token
+
+    def fetch_metrics(self, service_name: str, grafana_window: str) -> Optional[Dict[str, Any]]:
+        # Hook reserved for instant/range PromQL queries (container CPU, Cgroup/Process RAM, Swap, Load 1m)
+        return None
+
+
+def _get_grafana_provider() -> GrafanaDataProvider:
+    api_url = (os.getenv("PROMETHEUS_URL") or os.getenv("GRAFANA_API_URL") or "").strip()
+    token = (os.getenv("GRAFANA_API_TOKEN") or os.getenv("PROMETHEUS_TOKEN") or "").strip()
+    if api_url:
+        return PrometheusGrafanaProvider(api_url=api_url, token=token)
+    return GrafanaDataProvider()
 
 
 def _classify_grafana_bucket(path_str: str) -> str:
@@ -584,7 +653,7 @@ def build_stress_test_graph(
         err = m.error_rate if m else 1.0
         path: Literal["A", "B"] = "B" if (p95 <= sla and err < 0.01) else "A"
         _log(state, "phase3_smoke_3_5", f"Decision smoke_path={path} (p95={p95:.1f}ms, sla={sla:.1f}ms, err={err*100:.2f}%)")
-        return {
+        updates: Dict[str, Any] = {
             "smoke_p95_ms": p95,
             "smoke_error_rate": err,
             "smoke_path": path,
@@ -599,6 +668,14 @@ def build_stress_test_graph(
                 )
             ],
         }
+        if not m or m.total_requests == 0 or err >= 0.01 or res.aborted_early:
+            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
+            codes = [str(c) for c in sorted(set(raw_codes))]
+            detail = f" ({err*100:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + (" | abortOnFail" if res.aborted_early else "") + ")"
+            _log(state, "phase3_smoke_3_5", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
+            updates["status"] = "BLOCKED"
+            updates["error_message"] = f"Phase 3 (3 VUs × 5m) smoke test stopped/failed{detail}."
+        return updates
 
     def phase3_ramping_node(state: StressTestState) -> Dict[str, Any]:
         stages = state.get("ramping_stages") or _default_stages()
@@ -624,7 +701,7 @@ def build_stress_test_graph(
             f"Stepped slice max_rpm={max_rpm:.2f} candidate_rpm={cand_rpm:.2f} completed_all={completed_all} steps={len(stepped.steps) if stepped else 0}",
         )
 
-        return {
+        updates: Dict[str, Any] = {
             "stepped_result": asdict(stepped) if stepped else {},
             "candidate_rpm": float(cand_rpm),
             "max_observed_rpm": float(max_rpm),
@@ -640,6 +717,15 @@ def build_stress_test_graph(
                 )
             ],
         }
+        err_r = res.metrics.error_rate if res.metrics else 1.0
+        if err_r >= 0.01 or res.aborted_early:
+            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
+            codes = [str(c) for c in sorted(set(raw_codes))]
+            detail = f" ({err_r*100:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + (" | abortOnFail" if res.aborted_early else "") + ")"
+            _log(state, "phase3_ramping_vus", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
+            updates["status"] = "BLOCKED"
+            updates["error_message"] = f"Phase 3 ramping test aborted/failed{detail}."
+        return updates
 
     def phase3_confirm_5_5_node(state: StressTestState) -> Dict[str, Any]:
         _maybe_approve_step(state, "phase3_confirm_5_5", {"vus": 5, "duration": "5m"})
@@ -757,14 +843,20 @@ def build_stress_test_graph(
         }
 
     def phase6_grafana_node(state: StressTestState) -> Dict[str, Any]:
+        history = state.get("history") or []
+        grafana_window = state.get("grafana_window") or _compute_grafana_window(history)
+        failure_summary = _summarize_failures(history)
+        provider = _get_grafana_provider()
+
         if state.get("skip_grafana"):
             return {
+                "grafana_window": grafana_window,
                 "grafana_notes": "تحلیل گرافانا طبق تنظیم آزمون غیرفعال شده است؛ ارزیابی صرفاً بر اساس داده‌های k6 انجام گردید.",
                 "grafana_resource_brief": "پایش گرافانا در این آزمون غیرفعال بود و تحلیل صرفاً مبتنی بر سنجه‌های کلاینت k6 است.",
                 "grafana_complete": True,
             }
         if state.get("grafana_complete"):
-            return {}
+            return {"grafana_window": grafana_window}
 
         notes = state.get("grafana_notes", "").strip()
         resource_brief = state.get("grafana_resource_brief", "").strip()
@@ -778,35 +870,47 @@ def build_stress_test_graph(
         }
 
         if not notes and not img_paths and not by_test_paths:
-            provided = interrupt(
-                {
-                    "phase": "phase6_grafana_validation",
-                    "question": "Provide Grafana screenshot paths (or grafana_images_by_test) and/or resource observations, or skip_grafana=True.",
-                    "history_count": len(state.get("history") or []),
-                }
-            )
-            if isinstance(provided, dict):
-                if provided.get("skip_grafana"):
-                    return {
-                        "skip_grafana": True,
-                        "grafana_notes": "تحلیل گرافانا طبق درخواست کاربر رد شد؛ گزارش صرفاً بر اساس داده‌های k6 تدوین گردید.",
-                        "grafana_resource_brief": "پایش گرافانا بنا به درخواست کاربر غیرفعال شد (تحلیل صرفاً بر پایه داده‌های k6).",
-                        "grafana_complete": True,
-                    }
-                notes = str(provided.get("grafana_notes", "")).strip()
-                resource_brief = str(provided.get("grafana_resource_brief", "")).strip() or resource_brief
-                img_paths = list(provided.get("grafana_image_paths") or [])
-                by_test_paths = {
-                    k: list(v) for k, v in (provided.get("grafana_images_by_test") or {}).items() if v
-                }
-                links = list(provided.get("grafana_image_links") or [])
-                links_by_test = {
-                    k: list(v) for k, v in (provided.get("grafana_image_links_by_test") or {}).items() if v
-                }
-                complete = bool(provided.get("grafana_complete", bool(notes or img_paths or by_test_paths)))
+            api_metrics = provider.fetch_metrics(state.get("service_name", ""), grafana_window)
+            if api_metrics:
+                notes = str(api_metrics.get("notes") or "")
+                resource_brief = str(api_metrics.get("resource_brief") or resource_brief)
+                complete = True
             else:
-                notes = str(provided or "").strip()
-                complete = bool(notes)
+                provided = interrupt(
+                    {
+                        "phase": "phase6_grafana_validation",
+                        "question": "Provide Grafana screenshot paths (or grafana_images_by_test) and/or resource observations, or skip_grafana=True.",
+                        "history_count": len(history),
+                        "test_status": state.get("status", "RUNNING"),
+                        "error_message": state.get("error_message", ""),
+                        "grafana_window": grafana_window,
+                        "failure_summary": failure_summary,
+                        "provider_mode": provider.mode,
+                    }
+                )
+                if isinstance(provided, dict):
+                    if provided.get("skip_grafana"):
+                        return {
+                            "grafana_window": grafana_window,
+                            "skip_grafana": True,
+                            "grafana_notes": "تحلیل گرافانا طبق درخواست کاربر رد شد؛ گزارش صرفاً بر اساس داده‌های k6 تدوین گردید.",
+                            "grafana_resource_brief": "پایش گرافانا بنا به درخواست کاربر غیرفعال شد (تحلیل صرفاً بر پایه داده‌های k6).",
+                            "grafana_complete": True,
+                        }
+                    notes = str(provided.get("grafana_notes", "")).strip()
+                    resource_brief = str(provided.get("grafana_resource_brief", "")).strip() or resource_brief
+                    img_paths = list(provided.get("grafana_image_paths") or [])
+                    by_test_paths = {
+                        k: list(v) for k, v in (provided.get("grafana_images_by_test") or {}).items() if v
+                    }
+                    links = list(provided.get("grafana_image_links") or [])
+                    links_by_test = {
+                        k: list(v) for k, v in (provided.get("grafana_image_links_by_test") or {}).items() if v
+                    }
+                    complete = bool(provided.get("grafana_complete", bool(notes or img_paths or by_test_paths)))
+                else:
+                    notes = str(provided or "").strip()
+                    complete = bool(notes)
         else:
             complete = True
 
@@ -822,6 +926,7 @@ def build_stress_test_graph(
                 by_test_paths.setdefault(bucket, []).append(p)
 
         # Optional upload of per-test screenshots to GitLab project uploads
+        upload_warning = ""
         if state.get("upload_grafana_to_gitlab") and state.get("project_id") and (by_test_paths or img_paths):
             try:
                 client = GitLabClient()
@@ -845,7 +950,8 @@ def build_stress_test_graph(
                     if bucket_links:
                         links_by_test[bucket] = bucket_links
             except Exception as exc:
-                notes = (notes + f"\n(خطا در آپلود تصاویر گرافانا به گیت‌لب: {exc})").strip()
+                upload_warning = f"(خطا در آپلود تصاویر گرافانا به گیت‌لب: {exc})"
+                _log(state, "phase6_grafana", f"GitLab upload failed (Vision will still proceed): {exc}")
 
         # Optional Vision analysis if screenshots provided and configured model supports vision
         if img_paths and supports_vision(role="analyst") and not notes:
@@ -855,16 +961,23 @@ def build_stress_test_graph(
             if state.get("infra_notes"):
                 infra_parts.append(f"Additional infrastructure context: {state['infra_notes']}.")
             infra_hint = (" " + " ".join(infra_parts)) if infra_parts else ""
+            win_hint = f" Inspection window: {grafana_window}." if grafana_window else ""
+            fail_hint = f" Observed k6 error events:\n{failure_summary}\n" if failure_summary else ""
 
             content_parts: List[Any] = [
                 {
                     "type": "text",
                     "text": (
-                        "Analyze these Grafana container screenshots concisely in Persian: "
-                        "1) CPU avg/peak (flag if >80%), 2) Load 1/5/15 vs allocated CPU cores and active workers, "
-                        "3) Cgroup/Process RAM peak & stability, Swap, 4) load balance across replicas & anomalies."
+                        "Analyze these Grafana container screenshots concisely in Persian for root-cause performance correlation:\n"
+                        "1) Start with a single 2-line Persian executive summary sentence.\n"
+                        "2) Per-container CPU min/max/avg (flag >80%), Cgroup Memory min/max, Process Memory min/max (flag >=100%), Load 1m, Swap.\n"
+                        "3) Load Balancer symmetry: explicitly check if traffic hit only a subset of containers while others stayed idle (<5% CPU).\n"
+                        "4) OOMKill / Worker Restart correlation: check for sudden drops in Cgroup/Process Memory matching k6 error timestamps.\n"
+                        "5) Provide 1-2 concrete remediation actions (LB upstream, RAM limit, or worker tuning)."
                         + infra_hint
-                        + " Return 1 short paragraph; do NOT use backticks inside {+...+} or {-...-}."
+                        + win_hint
+                        + fail_hint
+                        + " IMPORTANT GLFM RULES: Every bullet MUST start with a Persian word (e.g. '* **کانتینر lip-reading-1:** ...', NEVER '- lip-reading-1:'), use ASCII '1. ', '2. ' for numbered items, and do NOT use backticks or ** inside {+...+} or {-...-}."
                     ),
                 }
             ]
@@ -884,9 +997,16 @@ def build_stress_test_graph(
                 notes = f"تحلیل خودکار تصویر ناموفق بود ({exc})؛ نیازمند بررسی دستی."
                 _log(state, "phase6_grafana", f"Vision analysis FAILED: {exc}")
 
+        clean_notes = notes or "داده‌های گرافانا دریافت و ثبت شد."
+        if upload_warning:
+            _log(state, "phase6_grafana", upload_warning)
+        brief_default = next((ln.strip() for ln in clean_notes.splitlines() if ln.strip()), clean_notes)
+        if len(brief_default) > 360:
+            brief_default = brief_default[:357].rsplit(" ", 1)[0] + "..."
         return {
-            "grafana_notes": notes or "داده‌های گرافانا دریافت و ثبت شد.",
-            "grafana_resource_brief": resource_brief or notes or "داده‌های گرافانا دریافت و ثبت شد.",
+            "grafana_window": grafana_window,
+            "grafana_notes": clean_notes,
+            "grafana_resource_brief": resource_brief or brief_default,
             "grafana_image_paths": img_paths,
             "grafana_images_by_test": by_test_paths,
             "grafana_image_links": links,
@@ -964,6 +1084,8 @@ def build_stress_test_graph(
                         ended_at=str(entry.get("ended_at") or ""),
                         metrics=m_obj,
                         console_tail=_hydrate_console(entry),
+                        grafana_image_links=[tuple(pair) for pair in (links_by_test.get(test_id) or links_by_test.get(phase) or []) if len(pair) == 2],
+                        failure_timeline=list(entry.get("failure_timeline") or []),
                     )
                 )
                 continue
@@ -996,6 +1118,7 @@ def build_stress_test_graph(
                     stepped=stepped_obj if phase == "phase3_ramping_vus" else None,
                     grafana_image_links=matched_links,
                     extra_note=extra_note,
+                    failure_timeline=list(entry.get("failure_timeline") or []),
                 )
             )
 
@@ -1073,12 +1196,27 @@ def build_stress_test_graph(
             return "blocked" if state.get("status") == "BLOCKED" else next_node
         return _fn
 
+    def _has_load_history(state: StressTestState) -> bool:
+        for h in state.get("history") or []:
+            if int((h.get("metrics") or {}).get("total_requests", 0)) > 0:
+                return True
+        return False
+
+    def _route_post_load_or_blocked(next_node: str):
+        def _fn(state: StressTestState) -> str:
+            if state.get("status") == "BLOCKED":
+                return "phase6_grafana" if _has_load_history(state) else "blocked"
+            return next_node
+        return _fn
+
     def _route_after_smoke(state: StressTestState) -> str:
         if state.get("status") == "BLOCKED":
-            return "blocked"
+            return "phase6_grafana" if _has_load_history(state) else "blocked"
         return "ramping"
 
     def _route_after_ramping(state: StressTestState) -> str:
+        if state.get("status") == "BLOCKED":
+            return "phase6_grafana"
         if state.get("smoke_path") == "B":
             return "confirm_5_5"
         return "phase4_sustained"
@@ -1156,23 +1294,23 @@ def build_stress_test_graph(
     )
     builder.add_conditional_edges(
         "phase1_sanity",
-        _route_if_blocked("phase2_light"),
-        {"phase2_light": "phase2_light", "blocked": END},
+        _route_post_load_or_blocked("phase2_light"),
+        {"phase2_light": "phase2_light", "phase6_grafana": "phase6_grafana", "blocked": END},
     )
     builder.add_conditional_edges(
         "phase2_light",
-        _route_if_blocked("phase3_smoke"),
-        {"phase3_smoke": "phase3_smoke", "blocked": END},
+        _route_post_load_or_blocked("phase3_smoke"),
+        {"phase3_smoke": "phase3_smoke", "phase6_grafana": "phase6_grafana", "blocked": END},
     )
     builder.add_conditional_edges(
         "phase3_smoke",
         _route_after_smoke,
-        {"ramping": "phase3_ramping", "blocked": END},
+        {"ramping": "phase3_ramping", "phase6_grafana": "phase6_grafana", "blocked": END},
     )
     builder.add_conditional_edges(
         "phase3_ramping",
         _route_after_ramping,
-        {"confirm_5_5": "phase3_confirm_5_5", "phase4_sustained": "phase4_sustained"},
+        {"confirm_5_5": "phase3_confirm_5_5", "phase4_sustained": "phase4_sustained", "phase6_grafana": "phase6_grafana"},
     )
     builder.add_conditional_edges(
         "phase3_confirm_5_5",

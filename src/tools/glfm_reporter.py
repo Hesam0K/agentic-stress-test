@@ -370,6 +370,7 @@ class TestRunReportItem:
     stepped: Optional[SteppedAnalysisResult] = None
     grafana_image_links: List[tuple[str, str]] = field(default_factory=list)
     extra_note: str = ""
+    failure_timeline: List[Dict[str, str]] = field(default_factory=list)
 
 
 def _render_console_fallback(m: K6SummaryMetrics) -> str:
@@ -391,11 +392,17 @@ def _render_console_fallback(m: K6SummaryMetrics) -> str:
 
 
 def _render_sla_table(m: K6SummaryMetrics, heading_col: str = "سنجه زمانی") -> str:
+    expected_row = ""
+    if m.error_rate > 0 and m.expected_p95_ms > 0:
+        expected_row = (
+            f"\n| **پاسخ‌های موفق (`expected_response:true`)** | مقدار `{_fmt_sec(m.expected_min_ms)}` | مقدار `{_fmt_sec(m.expected_med_ms)}` | "
+            f"مقدار `{_fmt_sec(m.expected_avg_ms)}` | مقدار `{_fmt_sec(m.expected_p90_ms)}` | مقدار `{_fmt_sec(m.expected_p95_ms)}` | مقدار `{_fmt_sec(m.expected_max_ms)}` |"
+        )
     return f"""<div dir="rtl" align="right" style="text-align: right;">
 
 | {heading_col} | کمینه (`min`) | میانه (`med`) | میانگین (`avg`) | صدک ۹۰ (`p90`) | صدک ۹۵ (`p95`) | بیشینه (`max`) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **کل زمان درخواست (`duration`)** | مقدار `{_fmt_sec(m.min_ms)}` | مقدار `{_fmt_sec(m.med_ms)}` | مقدار `{_fmt_sec(m.avg_ms)}` | مقدار `{_fmt_sec(m.p90_ms)}` | مقدار `{_fmt_sec(m.p95_ms)}` | مقدار `{_fmt_sec(m.max_ms)}` |
+| **کل زمان درخواست (`duration`)** | مقدار `{_fmt_sec(m.min_ms)}` | مقدار `{_fmt_sec(m.med_ms)}` | مقدار `{_fmt_sec(m.avg_ms)}` | مقدار `{_fmt_sec(m.p90_ms)}` | مقدار `{_fmt_sec(m.p95_ms)}` | مقدار `{_fmt_sec(m.max_ms)}` |{expected_row}
 | **سهم آپلود شبکه (`sending`)** | مقدار `{_fmt_sec(m.sending_min_ms)}` | مقدار `{_fmt_sec(m.sending_med_ms)}` | مقدار `{_fmt_sec(m.sending_avg_ms)}` | مقدار `{_fmt_sec(m.sending_p90_ms)}` | مقدار `{_fmt_sec(m.sending_p95_ms)}` | مقدار `{_fmt_sec(m.sending_max_ms)}` |
 | **سهم پردازش سرور (`waiting`)** | مقدار `{_fmt_sec(m.waiting_min_ms)}` | مقدار `{_fmt_sec(m.waiting_med_ms)}` | مقدار `{_fmt_sec(m.waiting_avg_ms)}` | مقدار `{_fmt_sec(m.waiting_p90_ms)}` | مقدار `{_fmt_sec(m.waiting_p95_ms)}` | مقدار `{_fmt_sec(m.waiting_max_ms)}` |
 
@@ -484,15 +491,17 @@ def _build_common_summary_context(
     error_message: str = "",
 ) -> Dict[str, Any]:
     err_pct = summary_run.error_rate * 100.0
-    passed_sla = (summary_run.error_rate < 0.01) and (summary_run.p95_ms <= sla_p95_ms)
+    eff_p95_ms = summary_run.expected_p95_ms if (summary_run.error_rate > 0 and summary_run.expected_p95_ms > 0) else summary_run.p95_ms
+    eff_avg_ms = summary_run.expected_avg_ms if (summary_run.error_rate > 0 and summary_run.expected_avg_ms > 0) else summary_run.avg_ms
+    eff_med_ms = summary_run.expected_med_ms if (summary_run.error_rate > 0 and summary_run.expected_med_ms > 0) else summary_run.med_ms
+    p95_str = _fmt_sec(eff_p95_ms)
+    avg_str = _fmt_sec(eff_avg_ms)
+    med_str = _fmt_sec(eff_med_ms)
+    passed_sla = (summary_run.error_rate < 0.01) and (eff_p95_ms <= sla_p95_ms)
     target_met = passed_sla and (summary_run.rpm >= target_rpm)
 
     rpm_str = f"{summary_run.rpm:.2f}"
     rps_str = f"{summary_run.rps:.2f}"
-    p95_str = _fmt_sec(summary_run.p95_ms)
-    avg_str = _fmt_sec(summary_run.avg_ms)
-    med_str = _fmt_sec(summary_run.med_ms)
-
     plateau_note = ""
     if stepped and stepped.max_observed_rpm > 0:
         plateau_note = f" (اوج اشباع در آزمون پله‌ای برابر با `{stepped.max_observed_rpm:.1f} RPM` معادل `{stepped.max_observed_rpm/60.0:.2f} req/s` ثبت شد)"
@@ -510,9 +519,10 @@ def _build_common_summary_context(
             f"{{-نرخ خطای {err_pct:.2f} درصد و توقف به دلیل {reason_clean}-}}؛ پایداری بدون خطا تایید نگردید."
         )
 
-    p95_badge = f"{{+{p95_str}+}}" if summary_run.p95_ms <= sla_p95_ms else f"{{-{p95_str}-}}"
+    p95_badge = f"{{+{p95_str}+}}" if eff_p95_ms <= sla_p95_ms else f"{{-{p95_str}-}}"
+    ok_scope = " (درخواست‌های موفق `expected_response:true`)" if (summary_run.error_rate > 0 and summary_run.expected_p95_ms > 0) else ""
     latency_bullet = (
-        f"* **زمان پاسخگویی تحت این فشار:** میانگین `avg = {avg_str}`، میانه `med = {med_str}` و صدک ۹۵ برابر با {p95_badge} ثبت گردید."
+        f"* **زمان پاسخگویی تحت این فشار{ok_scope}:** میانگین `avg = {avg_str}`، میانه `med = {med_str}` و صدک ۹۵ برابر با {p95_badge} ثبت گردید."
     )
 
     if stepped and stepped.steps:
@@ -921,6 +931,7 @@ def build_aborted_blocked_report(
     summary_run: K6SummaryMetrics,
     grafana_notes: str = "آزمون پیش از ورود به مرحله پایش گرافانا متوقف گردید.",
     grafana_resource_brief: str = "",
+    grafana_image_links: Optional[List[tuple[str, str]]] = None,
     error_message: str = "",
     previous_note_url: Optional[str] = None,
     previous_rpm: Optional[float] = None,
@@ -968,6 +979,26 @@ def build_aborted_blocked_report(
             f"نرخ `{m.rpm:.2f} RPM` (`{m.rps:.2f}/s`) | زمان `{_fmt_sec(m.avg_ms)}` | زمان `{_fmt_sec(m.p95_ms)}` | {badge} |"
         )
         console_body = (item.console_tail or "").strip() or raw_console_tail.strip() or _render_console_fallback(m)
+        timeline_block = ""
+        if item.failure_timeline:
+            ev_rows = "\n".join(
+                f"| زمان `{ev.get('time', '-')}` | فایل `{ev.get('file', '-')}` | مدت `{ev.get('duration_ms', '-')}ms` | کد `{ev.get('status_code', '-')}` |"
+                for ev in item.failure_timeline
+            )
+            timeline_block = f"""
+
+<div dir="rtl" align="right" style="text-align: right;">
+
+| زمان رخداد | فایل ارسالی | مدت انتظار | کد HTTP |
+| ---: | ---: | ---: | ---: |
+{ev_rows}
+
+</div>"""
+        item_graf_block = "" if skip_grafana else _render_grafana_details(
+            item.grafana_image_links,
+            "مشاهده نمودارهای گرافانا همبسته با این مرحله",
+            wrap_hr=False,
+        )
         detail_blocks.append(f"""<details dir="rtl" align="right" style="text-align: right;">
 <summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title} و خروجی ترمینال ثبت‌شده</summary>
 
@@ -976,7 +1007,7 @@ def build_aborted_blocked_report(
 * **زمان اجرا:** {time_win}
 * **نرخ و خطا:** `{m.total_requests}` درخواست، نرخ خطای `{err_pct:.2f}%`، توان `{m.rpm:.2f} RPM` (`{m.rps:.2f} req/s`)
 
-{_render_sla_table(m, f"سنجه زمانی (مرحله {idx})")}
+{_render_sla_table(m, f"سنجه زمانی (مرحله {idx})")}{timeline_block}
 
 <div dir="ltr" align="left">
 
@@ -985,6 +1016,7 @@ def build_aborted_blocked_report(
 ```
 
 </div>
+{item_graf_block}
 
 </div>
 
@@ -1020,6 +1052,13 @@ def build_aborted_blocked_report(
 
 </div>
 """
+
+    attached_urls = {url for item in items for _, url in item.grafana_image_links}
+    unattached_links = [(alt, url) for alt, url in (grafana_image_links or []) if url not in attached_urls]
+    shared_media = "" if skip_grafana else _render_grafana_details(
+        unattached_links,
+        "مشاهده نمودارهای مانیتورینگ گرافانا در پنجره خطا",
+    )
 
     draft = f"""# ⚠️ گزارش توقف و انسداد آزمون فشار سرویس هوش {service_name} ({architecture_flavor})
 
@@ -1065,14 +1104,14 @@ def build_aborted_blocked_report(
 
 </div>
 
-</details>
+</details>{shared_media}
 
 ---
 
-#### 🖥️ وضعیت پایش گرافانا و گام پیشنهادی بعدی
+#### 🖥️ تحلیل ریشه‌ای منابع گرافانا و گام پیشنهادی بعدی
 
-1. **وضعیت منابع و گرافانا:** {ctx['resource_summary_text']}
-2. **اقدام اصلاحی پیشنهادی:** پیش از تکرار آزمون فشار، علت خطای ثبت‌شده در سرویس هدف و لایه گیت‌وی برطرف شده و سلامت درخواست‌های همزمان سبک مجدداً بررسی گردد.
+1. **تحلیل منابع و همبستگی گرافانا:** {ctx['resource_summary_text'] if skip_grafana else grafana_notes}
+2. **اقدام اصلاحی پیشنهادی:** بر اساس یافته‌های فوق، توزیع بار بین کانتینرها (`Load Balancing`)، سقف مصرف حافظه (`OOMKill`/ری‌استارت ورکرها) و خطای `5xx`/گیت‌وی بررسی و پیش از تکرار تست رفع گردد.
 
 {DEFAULT_TAG_FOOTER}
 """
@@ -1124,6 +1163,7 @@ def build_final_stress_report(
             summary_run=summary_run,
             grafana_notes=grafana_notes,
             grafana_resource_brief=grafana_resource_brief,
+            grafana_image_links=grafana_image_links,
             error_message=error_message,
             previous_note_url=previous_note_url,
             previous_rpm=previous_rpm,

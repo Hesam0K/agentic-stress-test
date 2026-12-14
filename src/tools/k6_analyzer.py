@@ -48,6 +48,12 @@ class K6SummaryMetrics:
     vus_max: int = 0
     data_sent_bytes: float = 0.0
     data_received_bytes: float = 0.0
+    expected_avg_ms: float = 0.0
+    expected_med_ms: float = 0.0
+    expected_min_ms: float = 0.0
+    expected_max_ms: float = 0.0
+    expected_p90_ms: float = 0.0
+    expected_p95_ms: float = 0.0
     custom_trends: Dict[str, Dict[str, float]] = field(default_factory=dict)
 
 
@@ -165,6 +171,11 @@ def parse_summary_json(summary_path: Path) -> K6SummaryMetrics:
     vus_max = _vals("vus_max")
     data_sent = _vals("data_sent")
     data_recv = _vals("data_received")
+    expected_duration: Dict[str, Any] = {}
+    for m_name in metrics:
+        if m_name.startswith("http_req_duration{") and "expected_response:true" in m_name:
+            expected_duration = _vals(m_name)
+            break
 
     total_reqs = int(http_reqs.get("count", 0))
     failed_reqs = int(http_failed.get("passes", 0))
@@ -240,8 +251,52 @@ def parse_summary_json(summary_path: Path) -> K6SummaryMetrics:
         vus_max=int(vus_max.get("max", 0)),
         data_sent_bytes=float(data_sent.get("count", 0.0)),
         data_received_bytes=float(data_recv.get("count", 0.0)),
+        expected_avg_ms=float(expected_duration.get("avg", 0.0)),
+        expected_med_ms=float(expected_duration.get("med", 0.0)),
+        expected_min_ms=float(expected_duration.get("min", 0.0)),
+        expected_max_ms=float(expected_duration.get("max", 0.0)),
+        expected_p90_ms=float(expected_duration.get("p(90)", 0.0)),
+        expected_p95_ms=float(expected_duration.get("p(95)", 0.0)),
         custom_trends=custom_trends,
     )
+
+
+_CHECK_FAILED_RE = re.compile(
+    r"\[CHECK FAILED\]\s*(?:Time:\s*(?P<time>[^|\s]+)\s*\|\s*)?(?:File:\s*(?P<file>[^|\s]+)\s*\|\s*)?Duration:\s*(?P<dur>[\d.]+)ms"
+)
+
+
+def extract_failure_timeline(raw_log: str, limit: int = 12) -> List[Dict[str, str]]:
+    """Extract structured failure events ([CHECK FAILED] + [STATUS CODE]) from raw k6 logs."""
+    events: List[Dict[str, str]] = []
+    cleaned = _ANSI_RE.sub("", raw_log or "")
+    lines = cleaned.splitlines()
+    for idx, ln in enumerate(lines):
+        m = _CHECK_FAILED_RE.search(ln)
+        if not m:
+            continue
+        ts = (m.group("time") or "").strip()
+        if not ts:
+            ts_m = re.search(r'time="([^"]+)"', ln)
+            if ts_m:
+                ts = ts_m.group(1)
+        status_code = ""
+        for look_ahead in range(idx + 1, min(idx + 5, len(lines))):
+            sc_m = re.search(r"\[STATUS CODE\]\s*(\d+)", lines[look_ahead])
+            if sc_m:
+                status_code = sc_m.group(1)
+                break
+        events.append(
+            {
+                "time": ts or "-",
+                "file": (m.group("file") or "-").strip(),
+                "duration_ms": (m.group("dur") or "0").strip(),
+                "status_code": status_code or "-",
+            }
+        )
+        if len(events) >= limit:
+            break
+    return events
 
 
 def _fmt_k6_ms(ms: float) -> str:

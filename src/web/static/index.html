@@ -473,6 +473,7 @@
 let currentThreadId = null;
 let currentSnapshot = null;
 let pollTimer = null;
+let lastInterruptKey = null;
 
 function applyPreset() {
   const p = document.getElementById("f_preset").value;
@@ -530,6 +531,7 @@ function toggleModeFields() {
 
 function showNewForm() {
   currentThreadId = null;
+  lastInterruptKey = null;
   document.getElementById("newRunSection").classList.remove("hidden");
   document.getElementById("runDetailSection").classList.add("hidden");
 }
@@ -689,6 +691,7 @@ async function startNewRun() {
 
 async function selectRun(tid) {
   currentThreadId = tid;
+  lastInterruptKey = null;
   document.getElementById("newRunSection").classList.add("hidden");
   document.getElementById("runDetailSection").classList.remove("hidden");
   await refreshCurrent();
@@ -734,10 +737,16 @@ function renderInterrupt(s) {
   const body = document.getElementById("interruptBody");
   if (!s.interrupts || s.interrupts.length === 0 || s.is_working) {
     card.classList.add("hidden");
+    lastInterruptKey = null;
     return;
   }
   card.classList.remove("hidden");
   const intr = s.interrupts[0];
+  const nextKey = `${s.thread_id || ""}:${JSON.stringify(intr)}`;
+  if (nextKey === lastInterruptKey && body.innerHTML.trim() !== "") {
+    return;
+  }
+  lastInterruptKey = nextKey;
   if (intr.action === "approve_step") {
     body.innerHTML = `
       <p>آیا مرحله <strong>${intr.step}</strong> اجرا شود؟</p>
@@ -766,8 +775,15 @@ function renderInterrupt(s) {
       </div>
     `;
   } else if (intr.phase === "phase6_grafana_validation") {
+    const winBox = intr.grafana_window
+      ? `<div style="margin-bottom:8px;padding:8px 10px;border-radius:7px;background:rgba(56,189,248,.12);font-size:0.82rem;"><strong>بازه پیشنهادی گرافانا:</strong> <span dir="ltr">${intr.grafana_window}</span></div>`
+      : "";
+    const errWarn = (intr.test_status === "BLOCKED" || intr.error_message)
+      ? `<div style="margin-bottom:8px;padding:8px 10px;border-radius:7px;background:rgba(245,158,11,.15);color:#fde68a;font-size:0.82rem;"><strong>توقف زودهنگام روی بار (${intr.error_message || "BLOCKED"}):</strong> تصاویر گرافانای همین بازه را آپلود کنید تا همبستگی خطا، توزیع بار و احتمال OOMKill تحلیل شود.${intr.failure_summary ? `<pre style="margin-top:6px;font-size:0.75rem;">${intr.failure_summary}</pre>` : ""}</div>`
+      : "";
     body.innerHTML = `
       <p>اسکرین‌شات‌های گرافانا را برای هر تست آپلود کنید یا از این مرحله عبور نمایید:</p>
+      ${errWarn}${winBox}
       <div class="row">
         <div>
           <label>دسته‌بندی آزمون برای تصاویر فعلی</label>
@@ -781,13 +797,15 @@ function renderInterrupt(s) {
         </div>
         <div>
           <label>انتخاب تصاویر گرافانا (PNG/JPG)</label>
-          <input id="g_files" type="file" multiple accept="image/*" />
+          <input id="g_files" type="file" multiple accept="image/*" onchange="updateGrafanaFileList()" />
+          <div id="g_files_info" style="font-size:0.76rem;color:var(--accent);margin-top:4px;"></div>
         </div>
       </div>
       <div>
         <label>توضیحات یا مشاهدات دستی منابع (اختیاری - در صورت خالی بودن Vision تحلیل می‌کند)</label>
         <textarea id="g_notes" rows="2"></textarea>
       </div>
+      <div id="g_upload_status" style="font-size:0.8rem;color:var(--amber);margin:6px 0;"></div>
       <div class="flex-actions">
         <button onclick="uploadGrafana(false)">افزودن فایل این دسته (بدون ادامه)</button>
         <button class="success" onclick="uploadGrafana(true)">آپلود، تحلیل و تکمیل گزارش</button>
@@ -820,16 +838,43 @@ async function submitLocalContext() {
   });
 }
 
+function updateGrafanaFileList() {
+  const inp = document.getElementById("g_files");
+  const info = document.getElementById("g_files_info");
+  if (!inp || !info) return;
+  const names = Array.from(inp.files || []).map(f => f.name);
+  info.textContent = names.length ? `فایل‌های انتخاب‌شده (${names.length}): ${names.join("، ")}` : "";
+}
+
 async function uploadGrafana(autoResume) {
-  const files = document.getElementById("g_files").files;
+  const inp = document.getElementById("g_files");
+  const files = inp ? inp.files : [];
   const bucket = document.getElementById("g_bucket").value;
   const notes = document.getElementById("g_notes").value.trim();
+  const statusEl = document.getElementById("g_upload_status");
+  if ((!files || files.length === 0) && !notes) {
+    if (statusEl) statusEl.textContent = "لطفاً حداقل یک تصویر گرافانا یا توضیح متنی انتخاب کنید.";
+    return;
+  }
   const fd = new FormData();
   fd.append("bucket", bucket);
   fd.append("notes", notes);
   fd.append("auto_resume", autoResume ? "true" : "false");
   for (const f of files) fd.append("files", f);
-  await fetch(`/api/runs/${currentThreadId}/grafana`, { method: "POST", body: fd });
+  if (statusEl) statusEl.textContent = `در حال آپلود ${files.length} فایل و ارسال به فاز ۶...`;
+  const res = await fetch(`/api/runs/${currentThreadId}/grafana`, { method: "POST", body: fd });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (statusEl) statusEl.textContent = "خطا در آپلود: " + (data.detail || "نامشخص");
+    return;
+  }
+  if (statusEl) statusEl.textContent = `${(data.saved_paths || []).length} فایل در دسته ${bucket} ذخیره شد.`;
+  if (autoResume) {
+    lastInterruptKey = null;
+  } else if (inp) {
+    inp.value = "";
+    updateGrafanaFileList();
+  }
   await refreshCurrent();
 }
 

@@ -4,6 +4,32 @@
 
 ---
 
+## [0.4.0] - 2026-12-14
+
+### افزوده‌شده (`Added`)
+* **دانشنامه کامل مهندسی کارایی (`docs/07_COMPLETE_PERFORMANCE_AGENT_PLAYBOOK.md`):**
+  * تدوین مرجع جامع استانداردهای اسکریپت‌نویسی `k6` (انتخاب فایل رندم، `expected_response:true`، تایم‌استمپ شروع و پایان، آستانه‌های `abortOnFail`)، درخت تصمیم کامل فاز `۰` تا `۷` و ارجاع به اسکریپت‌های مرجع واقعی (`AGENTS.md`).
+* **همبستگی ریشه‌ای خطاها و تحلیل زمان خرابی (`k6` + `Phase 6` + `Phase 7`):**
+  * افزودن زمان دقیق (`Time`) و نام فایل انتخاب‌شده (`File`) در لاگ `[CHECK FAILED]` اسکریپت `templates/k6_parametric_template.js` و استخراج ساختاریافته تایم‌لاین خطا (`extract_failure_timeline`) در `src/tools/k6_analyzer.py` و `src/tools/vm_runner.py`.
+  * استخراج سنجه‌های اختصاصی درخواست‌های موفق `http_req_duration{expected_response:true}` (`expected_avg_ms`, `expected_med_ms`, `expected_p90_ms`, `expected_p95_ms`, ...) در `K6SummaryMetrics` و نمایش تفکیکی آن‌ها در جدول و نتیجه‌گیری گزارش توقف (`src/tools/glfm_reporter.py`).
+  * افزودن فیلد `grafana_window` در `StressTestState` (`src/graph/state.py`) و محاسبه خودکار بازه زمانی `۱` دقیقه قبل از اولین خطا/تست تا `۱` دقیقه بعد از پایان آزمون جهت هدایت دقیق کاربر و تحلیل `Vision` در `phase6_grafana_node` (`src/graph/workflow.py`).
+  * افزودن راهنمای پرامپت ساختاریافته برای مدل `Vision` جهت کشف عدم تقارن Load Balancer بین کانتینرها و همبستگی سقوط ناگهانی حافظه (`OOMKill`/ری‌استارت ورکر) با تایم‌لاین خطای `HTTP 5xx`.
+* **پوشش تست رگرسیون (`tests/test_platform.py`):**
+  * گسترش تست‌ها به **۱۸ تست** خودکار شامل پوشش `extract_failure_timeline`، متریک‌های `expected_response:true`، هدایت مسیر توقف زودهنگام روی بار (`BLOCKED`) به `phase6_grafana` و اطمینان از عدم توقف تحلیل `Vision` هنگام خطای آپلود گیت‌لب (`test_gitlab_upload_failure_does_not_suppress_vision_analysis`).
+
+### بهبودیافته (`Changed`)
+* **مسیریابی هوشمند توقف زودهنگام به فاز گرافانا (`src/graph/workflow.py`):**
+  * هدایت تمام شکست‌های رخ‌داده پس از شروع ارسال بار (`phase1_sanity`، `phase2_light`، `phase3_smoke` و `phase3_ramping`) به `phase6_grafana` (در صورت فعال بودن گرافانا و وجود تاریخچه اجرا) پیش از تولید گزارش نهایی `phase7_report`، به‌جای توقف مستقیم پیش از بررسی منابع.
+  * جداسازی خطای آپلود تصاویر گیت‌لب (`upload_warning`) از `grafana_notes` در `phase6_grafana_node` تا خطای شبکه یا احراز هویت گیت‌لب مانع اجرای تحلیل `Vision` نشود و پیام خطای آپلود در گزارش نهایی نشت نکند.
+  * حذف انتساب اشتباه اسکرین‌شات‌های `general` به جدول‌های `precheck_runs` (فازهای ۱ و ۲) در `phase7_report_node` برای جلوگیری از تکرار تصاویر در گزارش نهایی.
+* **بهبود زمان تاخیر آستانه حفاظتی (`templates/k6_parametric_template.js`):**
+  * افزایش پیش‌فرض `DELAY_ABORT_ERR` به `60s` و `DELAY_ABORT_P95` به `2m` در `templates/k6_parametric_template.js` و چاپ خلاصه تنظیمات و گاردها در خروجی ابتدای تست.
+* **رفع باگ انتخاب فایل گرافانا در پنل وب (`src/web/static/index.html`):**
+  * رفع پاک‌شدن فایل‌های انتخاب‌شده (`Choose Files`) در اثر رفرش ۲ثانیه‌ای فرم `Interrupt` با افزودن کلید تشخیص تغییر `lastInterruptKey`.
+  * نمایش بازه زمانی پیشنهادی گرافانا، خلاصه خطاهای رخ‌داده، لیست فایل‌های انتخاب‌شده (`updateGrafanaFileList`) و وضعیت لحظه‌ای آپلود در فرم فاز ۶ پنل وب.
+
+---
+
 ## [0.3.0] - 2026-12-13
 
 ### افزوده‌شده (`Added`)

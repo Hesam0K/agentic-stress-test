@@ -17,7 +17,7 @@ from typing import Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
 
-from src.tools.k6_analyzer import K6SummaryMetrics, extract_clean_k6_console, parse_summary_json
+from src.tools.k6_analyzer import K6SummaryMetrics, extract_clean_k6_console, extract_failure_timeline, parse_summary_json
 
 
 VMStatus = Literal["CONNECTED", "VM_NETWORK_ISOLATED", "BLOCKED", "BUSY"]
@@ -79,6 +79,7 @@ class K6RunResult:
     started_at: str = ""
     ended_at: str = ""
     failed_http_codes: List[int] = field(default_factory=list)
+    failure_timeline: List[Dict[str, str]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
 
 
@@ -521,6 +522,7 @@ def execute_k6_test(
             started_at=started_at,
             ended_at=ended_at,
             failed_http_codes=sorted({int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", combined_local)}),
+            failure_timeline=extract_failure_timeline(combined_local),
         )
 
     # Remote VM mode
@@ -615,5 +617,6 @@ def execute_k6_test(
         started_at=started_at,
         ended_at=ended_at,
         failed_http_codes=sorted({int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", combined_log)}),
+        failure_timeline=extract_failure_timeline(combined_log),
     )
 

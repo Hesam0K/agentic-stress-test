@@ -86,6 +86,7 @@ class StressTestState(TypedDict, total=False):
     upload_grafana_to_gitlab: bool
 
     # Phase 6 monitoring & Grafana validation
+    grafana_window: str
     grafana_notes: str
     grafana_resource_brief: str
     grafana_image_paths: List[str]

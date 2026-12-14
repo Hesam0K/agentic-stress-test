@@ -20,8 +20,8 @@ const SLA_P95_MS = Number(__ENV.SLA_P95_MS || 3000);
 const BREAKPOINT_P95_MS = Number(__ENV.BREAKPOINT_P95_MS || __ENV.ABORT_P95_MS || 30000);
 const ABORT_ERR_RATE = Number(__ENV.ABORT_ERR_RATE || 0.01);
 const ABORT_ON_FAIL = (__ENV.ABORT_ON_FAIL || 'true').toLowerCase() !== 'false';
-const DELAY_ABORT_ERR = __ENV.DELAY_ABORT_ERR || '30s';
-const DELAY_ABORT_P95 = __ENV.DELAY_ABORT_P95 || '1m';
+const DELAY_ABORT_ERR = __ENV.DELAY_ABORT_ERR || '60s';
+const DELAY_ABORT_P95 = __ENV.DELAY_ABORT_P95 || '2m';
 const TIMEOUT = __ENV.TIMEOUT || '60s';
 const DATA_DIR = (__ENV.DATA_DIR || '').replace(/\/+$/, '');
 
@@ -37,8 +37,13 @@ if (TARGET_HOST && TARGET_IP) {
 }
 
 export function printTestStartTime() {
+    const mediaInfo = loadedPackages.length > 0 ? `, Files: ${loadedPackages.length}` : '';
+    const vusInfo = __ENV.VUS ? `VUs=${__ENV.VUS}` : (__ENV.RATE ? `Rate=${__ENV.RATE}/${__ENV.TIME_UNIT || '1m'}` : '');
+    const durInfo = __ENV.DURATION ? `, Duration=${__ENV.DURATION}` : (__ENV.ITERATIONS ? `, Iterations=${__ENV.ITERATIONS}` : '');
     console.log(`────────────────────────────────────────────────────────────`);
     console.log(`  [${SERVICE_NAME} | ${SCENARIO_TYPE}] load test started: ${new Date().toLocaleString('fa-IR')}`);
+    console.log(`  Config: ${vusInfo}${durInfo}${mediaInfo}`);
+    console.log(`  Guards: Abort on Error > ${ABORT_ERR_RATE * 100}% (${DELAY_ABORT_ERR}) | Abort on P95 > ${BREAKPOINT_P95_MS / 1000}s (${DELAY_ABORT_P95})`);
     console.log(`  Target: ${TARGET_URL}`);
     console.log(`────────────────────────────────────────────────────────────`);
 }
@@ -252,6 +257,7 @@ export default function () {
             headers: { ...customHeaders },
         };
 
+        let selectedName = 'none';
         if (jsonBodyRaw) {
             payload = jsonBodyRaw;
             if (!params.headers['Content-Type'] && !params.headers['content-type']) {
@@ -261,9 +267,12 @@ export default function () {
             const formData = { ...formFields };
             const pkg = selectPackage();
             if (pkg) {
+                const names = [];
                 for (const [field, fileObj] of Object.entries(pkg.files)) {
                     formData[field] = http.file(fileObj.data, fileObj.name, fileObj.mime);
+                    names.push(fileObj.name);
                 }
+                if (names.length > 0) selectedName = names.join(',');
             }
             payload = formData;
         }
@@ -294,7 +303,7 @@ export default function () {
         if (!ok) {
             const bodyPreview = res.body ? String(res.body).slice(0, 600) : '';
             console.log('-----------------------------------------');
-            console.log(`[CHECK FAILED] Duration: ${res.timings.duration}ms`);
+            console.log(`[CHECK FAILED] Time: ${new Date().toISOString()} | File: ${selectedName} | Duration: ${res.timings.duration}ms`);
             console.log(`[STATUS CODE] ${res.status}`);
             console.log(`[RAW RESPONSE BODY]: \n${bodyPreview}`);
             console.log('-----------------------------------------');

@@ -1071,6 +1071,230 @@ def test_glfm_three_templates_and_strict_validator():
     assert len(bad_html_errs) >= 3
 
 
+def test_expected_response_metrics_and_failure_timeline(tmp_path: Path):
+    from src.tools.k6_analyzer import extract_failure_timeline
+
+    sp = tmp_path / "err_summary.json"
+    sp.write_text(
+        json.dumps(
+            {
+                "metrics": {
+                    "http_reqs": {"values": {"count": 31, "rate": 0.5002}},
+                    "http_req_failed": {"values": {"rate": 0.2580, "passes": 8}},
+                    "http_req_duration": {
+                        "values": {"avg": 4710.0, "min": 50.9, "med": 4720.0, "max": 9770.0, "p(90)": 8070.0, "p(95)": 8660.0}
+                    },
+                    "http_req_duration{expected_response:true}": {
+                        "values": {"avg": 5730.0, "min": 3130.0, "med": 5340.0, "max": 9770.0, "p(90)": 8540.0, "p(95)": 8670.0}
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    m = parse_summary_json(sp)
+    assert m.min_ms == 50.9
+    assert m.expected_min_ms == 3130.0
+    assert m.expected_avg_ms == 5730.0
+    assert m.expected_p95_ms == 8670.0
+
+    raw = "\n".join(
+        [
+            'time="2026-12-13T16:50:25+03:30" level=info msg="[CHECK FAILED] Time: 2026-12-13T13:20:25Z | File: video6.mp4 | Duration: 3470.5ms" source=console',
+            'time="2026-12-13T16:50:25+03:30" level=info msg="[STATUS CODE] 502" source=console',
+            'time="2026-12-13T16:50:38+03:30" level=info msg="[CHECK FAILED] Time: 2026-12-13T13:20:38Z | File: video2.mp4 | Duration: 52.1ms" source=console',
+            'time="2026-12-13T16:50:38+03:30" level=info msg="[STATUS CODE] 502" source=console',
+        ]
+    )
+    events = extract_failure_timeline(raw)
+    assert len(events) == 2
+    assert events[0]["file"] == "video6.mp4"
+    assert events[0]["status_code"] == "502"
+    assert events[0]["duration_ms"] == "3470.5"
+    assert events[1]["file"] == "video2.mp4"
+
+
+def test_post_load_abort_routes_to_grafana_and_builds_root_cause_report(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("src.graph.workflow.PROJECT_ROOT", tmp_path)
+    conn = sqlite3.connect(str(tmp_path / "ckpt_abort.db"), check_same_thread=False)
+    saver = SqliteSaver(conn)
+
+    ran_tests: list[str] = []
+
+    def fake_runner(mode, run_id, test_id, script_path, env_vars, results_dir, collect_csv):
+        ran_tests.append(test_id)
+        results_dir.mkdir(parents=True, exist_ok=True)
+        sp = results_dir / f"{test_id}_summary.json"
+        if test_id == "p3_smoke_3vus_5m":
+            sp.write_text(
+                json.dumps(
+                    {
+                        "metrics": {
+                            "http_reqs": {"values": {"count": 31, "rate": 0.5002}},
+                            "http_req_failed": {"values": {"rate": 0.2580, "passes": 8}},
+                            "http_req_duration": {"values": {"avg": 4710.0, "min": 50.9, "med": 4720.0, "max": 9770.0, "p(90)": 8070.0, "p(95)": 8660.0}},
+                            "http_req_duration{expected_response:true}": {"values": {"avg": 5730.0, "min": 3130.0, "med": 5340.0, "max": 9770.0, "p(90)": 8540.0, "p(95)": 8670.0}},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return K6RunResult(
+                test_id=test_id,
+                exit_code=99,
+                aborted_early=True,
+                summary_path=sp,
+                csv_path=None,
+                metrics=parse_summary_json(sp),
+                started_at="2026-12-13 16:50:01",
+                ended_at="2026-12-13 16:51:03",
+                failed_http_codes=[502],
+                failure_timeline=[
+                    {"time": "2026-12-13T16:50:25", "file": "video6.mp4", "duration_ms": "3470.0", "status_code": "502"},
+                ],
+            )
+        reqs = 1 if test_id == "p1_sanity_1x1" else 25
+        sp.write_text(
+            json.dumps(
+                {
+                    "metrics": {
+                        "http_reqs": {"values": {"count": reqs, "rate": 1.0}},
+                        "http_req_failed": {"values": {"rate": 0.0, "passes": 0}},
+                        "http_req_duration": {"values": {"avg": 2000.0, "min": 1500.0, "med": 1900.0, "max": 2800.0, "p(90)": 2500.0, "p(95)": 2700.0}},
+                        "checks": {"values": {"passes": 3 * reqs, "fails": 0}},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        return K6RunResult(
+            test_id=test_id,
+            exit_code=0,
+            aborted_early=False,
+            summary_path=sp,
+            csv_path=None,
+            metrics=parse_summary_json(sp),
+            started_at="2026-12-13 16:49:00",
+            ended_at="2026-12-13 16:50:00",
+        )
+
+    app = build_stress_test_graph(
+        checkpointer=saver,
+        runner_fn=fake_runner,
+        probe_fn=lambda url, host, port, resolve_ip: VMConnectivityResult(status="CONNECTED", needs_host_resolve=True, resolve_ip="198.51.100.10"),
+        discovery_fn=lambda st: (200, {"status": 200, "data": {"message": "success"}}, ""),
+    )
+    cfg = {"configurable": {"thread_id": "smoke-abort-graf"}}
+    mid = app.invoke(
+        {
+            "run_id": "smoke_abort_1",
+            "issue_iid": 504,
+            "service_name": "lipReading",
+            "curl_command": "curl --location 'http://service.internal.example.com/lipReading' --form 'gt_text=\"hi\"'",
+            "execution_mode": "vm",
+            "cool_down_sec": 0.0,
+        },
+        config=cfg,
+    )
+    assert "p3_ramping_vus" not in ran_tests
+    assert "__interrupt__" in mid
+    intr_val = mid["__interrupt__"][0].value
+    assert intr_val["phase"] == "phase6_grafana_validation"
+    assert intr_val["test_status"] == "BLOCKED"
+    assert "2026-12-13 16:48:00 تا 2026-12-13 16:52:03" in intr_val["grafana_window"]
+    assert "video6.mp4" in intr_val["failure_summary"]
+
+    done = app.invoke(
+        Command(
+            resume={
+                "grafana_notes": "تمام ترافیک فقط روی کانتینر ۱ و ۲ رفت و کانتینر ۲ با رسیدن Process Memory به 102.5% دچار OOMKill شد.",
+                "grafana_image_links_by_test": {"smoke": [["lip-1", "/uploads/a/lip1.png"], ["lip-2", "/uploads/b/lip2.png"]]},
+                "grafana_complete": True,
+            }
+        ),
+        config=cfg,
+    )
+    md = done["final_report_md"]
+    assert done["status"] == "BLOCKED"
+    assert done["glfm_violations"] == []
+    assert "expected_response:true" in md
+    assert "8.67s" in md
+    assert "video6.mp4" in md
+    assert "OOMKill" in md
+    assert "/uploads/a/lip1.png" in md
+
+
+def test_gitlab_upload_failure_does_not_suppress_vision_analysis(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("src.graph.workflow.PROJECT_ROOT", tmp_path)
+    img_path = tmp_path / "c1.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    class FailingGitLabClient:
+        def upload_file(self, project_id, file_path):
+            raise RuntimeError("401 Client Error: Unauthorized")
+
+    class FakeVisionLLM:
+        def invoke(self, messages):
+            class Resp:
+                content = "خلاصه کوتاه منابع سرور: عدم تقارن بین کانتینرها رخ داده است.\n* **کانتینر 1:** مصرف رم بالای ۹۸ درصد داشت."
+            return Resp()
+
+    monkeypatch.setattr("src.graph.workflow.GitLabClient", FailingGitLabClient)
+    monkeypatch.setattr("src.graph.workflow.supports_vision", lambda role="analyst": True)
+    monkeypatch.setattr("src.graph.workflow.get_llm", lambda role="analyst": FakeVisionLLM())
+
+    conn = sqlite3.connect(str(tmp_path / "ckpt_vis.db"), check_same_thread=False)
+    app = build_stress_test_graph(
+        checkpointer=SqliteSaver(conn),
+        probe_fn=lambda url, host, port, resolve_ip: VMConnectivityResult(status="CONNECTED", needs_host_resolve=True, resolve_ip="198.51.100.10"),
+        discovery_fn=lambda st: (200, {"status": 200, "data": {"message": "success"}}, ""),
+        runner_fn=lambda mode, run_id, test_id, script_path, env_vars, results_dir, collect_csv: (
+            (results_dir.mkdir(parents=True, exist_ok=True) or True)
+            and (results_dir / f"{test_id}_summary.json").write_text(
+                json.dumps(
+                    {
+                        "metrics": {
+                            "http_reqs": {"values": {"count": 1 if test_id == "p1_sanity_1x1" else 25, "rate": 1.0}},
+                            "http_req_failed": {"values": {"rate": 0.5 if test_id == "p1_sanity_1x1" else 0.0, "passes": 1}},
+                            "http_req_duration": {"values": {"avg": 1000.0, "min": 800.0, "med": 950.0, "max": 1400.0, "p(90)": 1200.0, "p(95)": 1300.0}},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            and K6RunResult(
+                test_id=test_id,
+                exit_code=99,
+                aborted_early=False,
+                summary_path=results_dir / f"{test_id}_summary.json",
+                csv_path=None,
+                metrics=parse_summary_json(results_dir / f"{test_id}_summary.json"),
+            )
+        ),
+    )
+    cfg = {"configurable": {"thread_id": "vis-401-test"}}
+    app.invoke(
+        {
+            "run_id": "vis_401",
+            "project_id": "group/proj",
+            "service_name": "lipReading",
+            "curl_command": "curl --location 'http://service.internal.example.com/lipReading'",
+            "execution_mode": "vm",
+            "upload_grafana_to_gitlab": True,
+            "cool_down_sec": 0.0,
+        },
+        config=cfg,
+    )
+    done = app.invoke(
+        Command(resume={"grafana_image_paths": [str(img_path)], "grafana_complete": True}),
+        config=cfg,
+    )
+    assert "عدم تقارن بین کانتینرها" in done["grafana_notes"]
+    assert "401 Client Error" not in done["final_report_md"]
+    assert done["glfm_violations"] == []
+
+
+
 
 
 
