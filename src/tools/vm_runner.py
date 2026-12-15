@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
+from tenacity import retry, retry_if_exception_type, retry_if_result, stop_after_attempt, wait_exponential_jitter
 
 from src.tools.k6_analyzer import K6SummaryMetrics, extract_clean_k6_console, extract_failure_timeline, parse_summary_json
 
@@ -113,10 +114,60 @@ def _scp_base_args(cfg: VMConfig) -> List[str]:
     ]
 
 
+_UNSAFE_REMOTE_PATH_CHARS = set(";&|`$()<>\n\r'\"*?{}")
+
+
+def sanitize_identifier(raw: str, default: str = "run") -> str:
+    """Restrict run/test identifiers to safe filename/path characters [A-Za-z0-9_-]."""
+    cleaned = "".join(ch if (ch.isalnum() or ch in {"_", "-"}) else "_" for ch in str(raw or "").strip())
+    return cleaned.strip("_") or default
+
+
+def format_remote_dir_for_shell(raw_dir: str) -> str:
+    """Validate a remote directory path against shell injection while preserving ~/ expansion."""
+    cleaned = str(raw_dir or "").strip()
+    if not cleaned:
+        raise ValueError("Remote directory path cannot be empty.")
+    if any(ch in _UNSAFE_REMOTE_PATH_CHARS for ch in cleaned):
+        raise ValueError(f"Unsafe characters detected in remote directory path: {cleaned!r}")
+    if cleaned == "~":
+        return "~"
+    if cleaned.startswith("~/"):
+        rest = cleaned[2:].lstrip("/")
+        return f"~/{shlex.quote(rest)}" if rest else "~"
+    return shlex.quote(cleaned)
+
+
 def run_ssh_command(cfg: VMConfig, remote_cmd: str, timeout: int = 60) -> subprocess.CompletedProcess:
     """Execute a non-interactive SSH command on the Test Runner VM."""
     cmd = _ssh_base_args(cfg) + [remote_cmd]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _is_transient_ssh_result(proc: subprocess.CompletedProcess) -> bool:
+    """Return True for SSH transport exit code 255 (connection reset/handshake drop)."""
+    return proc.returncode == 255
+
+
+@retry(
+    retry=(retry_if_exception_type(subprocess.TimeoutExpired) | retry_if_result(_is_transient_ssh_result)),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential_jitter(initial=0.5, max=4.0),
+    reraise=True,
+)
+def run_ssh_command_resilient(cfg: VMConfig, remote_cmd: str, timeout: int = 20) -> subprocess.CompletedProcess:
+    """Execute an idempotent/read-only SSH command with bounded retry on transport drops."""
+    return run_ssh_command(cfg, remote_cmd, timeout=timeout)
+
+
+@retry(
+    retry=retry_if_exception_type((subprocess.TimeoutExpired, OSError)),
+    stop=stop_after_attempt(2),
+    wait=wait_exponential_jitter(initial=0.5, max=2.0),
+    reraise=True,
+)
+def _run_scp_resilient(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
 
 
 def mask_sensitive_text(text: str, secrets: Optional[List[str]] = None) -> str:
@@ -320,7 +371,13 @@ def check_vm_connectivity(
         'echo "DISK_MB=$(df -Pm ~ | awk \'NR==2{print $4}\')"; '
         'echo "MEM_MB=$(free -m | awk \'/^Mem:/{print $7}\')"'
     )
-    proc = run_ssh_command(vm_cfg, health_cmd, timeout=20)
+    try:
+        proc = run_ssh_command_resilient(vm_cfg, health_cmd, timeout=20)
+    except subprocess.TimeoutExpired:
+        return VMConnectivityResult(
+            status="BLOCKED",
+            reason="SSH connection to VM timed out after bounded retries.",
+        )
     if proc.returncode != 0:
         return VMConnectivityResult(
             status="BLOCKED",
@@ -370,18 +427,19 @@ def ensure_vm_media_cache(
 ) -> tuple[str, List[str]]:
     """Ensure ~/agentic_data/<service> exists on VM and return (abs_dir, file_names)."""
     vm_cfg = cfg or VMConfig.from_env()
-    safe_service = "".join(ch if (ch.isalnum() or ch in {"_", "-"}) else "_" for ch in service_name)
+    safe_service = sanitize_identifier(service_name, default="service")
     cache_rel = f"~/agentic_data/{safe_service}"
 
     setup_cmds = [f"mkdir -p {cache_rel}"]
     if remote_source_dir:
+        safe_src = format_remote_dir_for_shell(remote_source_dir)
         # Symlink existing media files from remote cache directory without copying
         setup_cmds.append(
-            f"for f in {remote_source_dir}/*; do [ -f \"$f\" ] && ln -sf \"$f\" {cache_rel}/; done"
+            f"for f in {safe_src}/*; do [ -f \"$f\" ] && ln -sf \"$f\" {cache_rel}/; done"
         )
     setup_cmds.append(f"cd {cache_rel} && pwd && ls -1")
 
-    proc = run_ssh_command(vm_cfg, " && ".join(setup_cmds), timeout=30)
+    proc = run_ssh_command_resilient(vm_cfg, " && ".join(setup_cmds), timeout=30)
     if proc.returncode != 0:
         raise RuntimeError(f"Failed to prepare VM media cache: {mask_sensitive_text(proc.stderr)}")
 
@@ -440,17 +498,30 @@ def _stream_command_output(
     def _reader() -> None:
         buf = bytearray()
         assert proc.stdout is not None
+        fd: Optional[int] = None
+        try:
+            fd = proc.stdout.fileno()
+        except Exception:
+            fd = None
+
         while True:
-            byte = proc.stdout.read(1)
-            if not byte:
+            data = os.read(fd, 4096) if fd is not None else proc.stdout.read(4096)
+            if not data:
                 break
-            if byte in (b"\n", b"\r"):
-                text = buf.decode("utf-8", errors="replace")
-                buf.clear()
-                chunks.append(text + ("\n" if byte == b"\n" else "\r"))
-                _emit(text, is_cr=(byte == b"\r"))
-            else:
-                buf.extend(byte)
+            if isinstance(data, str):
+                data = data.encode("utf-8", errors="replace")
+            start = 0
+            for idx, b_val in enumerate(data):
+                if b_val in (10, 13):  # \n or \r
+                    buf.extend(data[start:idx])
+                    text = buf.decode("utf-8", errors="replace")
+                    buf.clear()
+                    delim = "\n" if b_val == 10 else "\r"
+                    chunks.append(text + delim)
+                    _emit(text, is_cr=(b_val == 13))
+                    start = idx + 1
+            if start < len(data):
+                buf.extend(data[start:])
         if buf:
             tail = buf.decode("utf-8", errors="replace")
             chunks.append(tail)
@@ -481,9 +552,11 @@ def execute_k6_test(
     log_callback: Optional[Callable[[str], None]] = None,
 ) -> K6RunResult:
     """Execute k6 locally or on the Test Runner VM, returning parsed metrics and paths."""
+    safe_test_id = sanitize_identifier(test_id, default="k6_test")
+    safe_run_id = sanitize_identifier(run_id, default="run")
     local_results_dir.mkdir(parents=True, exist_ok=True)
-    local_summary = local_results_dir / f"{test_id}_summary.json"
-    local_csv = (local_results_dir / f"{test_id}_metrics.csv") if collect_csv else None
+    local_summary = local_results_dir / f"{safe_test_id}_summary.json"
+    local_csv = (local_results_dir / f"{safe_test_id}_metrics.csv") if collect_csv else None
 
     if mode == "local":
         inspect_cmd = ["k6", "inspect"]
@@ -527,16 +600,14 @@ def execute_k6_test(
 
     # Remote VM mode
     vm_cfg = cfg or VMConfig.from_env()
-    remote_run_dir = f"~/agentic_runs/{run_id}"
-    remote_script_name = script_path.name
-    remote_summary = f"{test_id}_summary.json"
-    remote_csv = f"{test_id}_metrics.csv"
+    remote_run_dir = f"~/agentic_runs/{safe_run_id}"
+    remote_script_name = sanitize_identifier(script_path.stem, default="k6_script") + (script_path.suffix or ".js")
+    remote_summary = f"{safe_test_id}_summary.json"
+    remote_csv = f"{safe_test_id}_metrics.csv"
 
-    run_ssh_command(vm_cfg, f"mkdir -p {remote_run_dir}", timeout=20)
-    scp_up = subprocess.run(
+    run_ssh_command_resilient(vm_cfg, f"mkdir -p {remote_run_dir}", timeout=20)
+    scp_up = _run_scp_resilient(
         _scp_base_args(vm_cfg) + [str(script_path), f"{vm_cfg.user}@{vm_cfg.host}:{remote_run_dir}/{remote_script_name}"],
-        capture_output=True,
-        text=True,
         timeout=60,
     )
     if scp_up.returncode != 0:
@@ -567,11 +638,9 @@ def execute_k6_test(
     )
     ended_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 3) Download summary.json
-    scp_sum = subprocess.run(
+    # 3) Download summary.json (bounded retry for transient SCP drops)
+    scp_sum = _run_scp_resilient(
         _scp_base_args(vm_cfg) + [f"{vm_cfg.user}@{vm_cfg.host}:{remote_run_dir}/{remote_summary}", str(local_summary)],
-        capture_output=True,
-        text=True,
         timeout=60,
     )
     if scp_sum.returncode != 0 and not local_summary.exists():
@@ -579,24 +648,34 @@ def execute_k6_test(
 
     # 4) Compress, download, decompress CSV, and clean up large remote CSV files
     downloaded_csv: Optional[Path] = None
+    warnings: List[str] = []
     if collect_csv and local_csv is not None:
-        gz_cmd = f"cd {remote_run_dir} && [ -f {shlex.quote(remote_csv)} ] && gzip -f {shlex.quote(remote_csv)}"
-        gz_proc = run_ssh_command(vm_cfg, gz_cmd, timeout=120)
-        if gz_proc.returncode == 0:
-            local_gz = local_results_dir / f"{test_id}_metrics.csv.gz"
-            scp_csv = subprocess.run(
-                _scp_base_args(vm_cfg)
-                + [f"{vm_cfg.user}@{vm_cfg.host}:{remote_run_dir}/{remote_csv}.gz", str(local_gz)],
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            if scp_csv.returncode == 0 and local_gz.exists():
-                with gzip.open(local_gz, "rb") as f_in, local_csv.open("wb") as f_out:
-                    shutil.copyfileobj(f_in, f_out)
-                local_gz.unlink(missing_ok=True)
-                downloaded_csv = local_csv
-            run_ssh_command(vm_cfg, f"rm -f {remote_run_dir}/{shlex.quote(remote_csv)}.gz", timeout=20)
+        try:
+            gz_cmd = f"cd {remote_run_dir} && [ -f {shlex.quote(remote_csv)} ] && gzip -f {shlex.quote(remote_csv)}"
+            gz_proc = run_ssh_command_resilient(vm_cfg, gz_cmd, timeout=120)
+            if gz_proc.returncode == 0:
+                local_gz = local_results_dir / f"{safe_test_id}_metrics.csv.gz"
+                scp_csv = _run_scp_resilient(
+                    _scp_base_args(vm_cfg)
+                    + [f"{vm_cfg.user}@{vm_cfg.host}:{remote_run_dir}/{remote_csv}.gz", str(local_gz)],
+                    timeout=180,
+                )
+                if scp_csv.returncode == 0 and local_gz.exists():
+                    with gzip.open(local_gz, "rb") as f_in, local_csv.open("wb") as f_out:
+                        shutil.copyfileobj(f_in, f_out)
+                    local_gz.unlink(missing_ok=True)
+                    downloaded_csv = local_csv
+                else:
+                    warnings.append(f"CSV download failed: {mask_sensitive_text(scp_csv.stderr)}")
+            else:
+                warnings.append("Remote CSV compression skipped or failed.")
+        except Exception as exc:
+            warnings.append(f"CSV retrieval error: {mask_sensitive_text(str(exc))}")
+        finally:
+            try:
+                run_ssh_command(vm_cfg, f"rm -f {remote_run_dir}/{shlex.quote(remote_csv)}.gz", timeout=20)
+            except Exception:
+                pass
 
     metrics = parse_summary_json(local_summary) if local_summary.exists() else None
     aborted = rc not in {0, 99} or "abortOnFail" in combined_log
@@ -618,5 +697,6 @@ def execute_k6_test(
         ended_at=ended_at,
         failed_http_codes=sorted({int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", combined_log)}),
         failure_timeline=extract_failure_timeline(combined_log),
+        warnings=warnings,
     )
 

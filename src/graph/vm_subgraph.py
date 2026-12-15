@@ -18,16 +18,38 @@ ConnectivityProbeFn = Callable[[str, str, int, str], VMConnectivityResult]
 
 
 def _has_valid_local_media(state: StressTestState) -> bool:
-    """Return True if local execution already has at least one accessible media file or directory."""
-    if state.get("file_specs"):
-        return True
+    """Return True if local execution has at least one existing, readable media file on disk."""
+    data_dir = str(state.get("data_dir") or "").strip()
+    specs = state.get("file_specs") or []
+    if specs:
+        all_specs_exist = True
+        saw_any = False
+        for pkg in specs:
+            if not isinstance(pkg, dict):
+                continue
+            for field_name, meta in pkg.items():
+                if field_name == "_weight" or not isinstance(meta, dict):
+                    continue
+                raw_path = str(meta.get("path") or "").strip()
+                if not raw_path:
+                    all_specs_exist = False
+                    continue
+                p = Path(raw_path)
+                if not p.is_absolute() and data_dir:
+                    p = Path(data_dir) / raw_path
+                saw_any = True
+                if not p.is_file():
+                    all_specs_exist = False
+        if saw_any and all_specs_exist:
+            return True
+
     local_dir = str(state.get("local_media_dir") or "").strip()
     if local_dir and Path(local_dir).is_dir():
         if any(p.is_file() and not p.name.startswith(".") for p in Path(local_dir).iterdir()):
             return True
-    for p_str in state.get("local_media_files") or []:
-        if Path(str(p_str)).is_file():
-            return True
+    local_files = state.get("local_media_files") or []
+    if local_files and any(Path(str(p_str)).is_file() for p_str in local_files):
+        return True
     for raw_val in (state.get("file_fields") or {}).values():
         if raw_val and Path(str(raw_val)).is_file():
             return True

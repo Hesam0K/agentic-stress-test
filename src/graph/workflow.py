@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import inspect
 import json
 import mimetypes
@@ -17,15 +16,27 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
-from langchain_core.messages import HumanMessage
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from pydantic import BaseModel
 
+from src.graph.context_parser import (
+    ExtraContextExtraction,
+    _extract_deterministic_context,
+    extract_extra_context,
+)
+from src.graph.grafana_provider import (
+    GrafanaDataProvider,
+    PrometheusGrafanaProvider,
+    _classify_grafana_bucket,
+    _get_grafana_provider,
+    _match_phase_bucket,
+    analyze_grafana_screenshots,
+)
 from src.graph.state import StressTestState
 from src.graph.vm_subgraph import ConnectivityProbeFn, build_vm_connectivity_subgraph
-from src.llm import extract_text, get_llm, load_llm_config, supports_vision
 from src.tools.curl_discovery import build_curl_command, infer_success_checks, parse_curl
+from src.llm import get_llm, supports_vision
 from src.tools.gitlab_client import GitLabClient
 from src.tools.glfm_reporter import TestRunReportItem, build_final_stress_report, preview_and_verify_glfm
 from src.tools.k6_analyzer import (
@@ -89,11 +100,15 @@ def _cool_down(state: StressTestState) -> None:
         time.sleep(sec)
 
 
+class UserCancelledError(RuntimeError):
+    """Raised when an operator explicitly declines an interactive step-approval prompt."""
+
+
 def _maybe_approve_step(state: StressTestState, step_label: str, params: Dict[str, Any]) -> None:
     if state.get("interactive_approval", False):
         resp = interrupt({"action": "approve_step", "step": step_label, "params": params})
         if isinstance(resp, dict) and resp.get("approved") is False:
-            raise RuntimeError(f"Execution cancelled by user before '{step_label}'.")
+            raise UserCancelledError(f"Execution cancelled by user before '{step_label}'.")
 
 
 def _default_discovery_probe(state: StressTestState) -> tuple[int, Any, str]:
@@ -148,6 +163,7 @@ def _build_base_env(state: StressTestState) -> Dict[str, str]:
         "HTTP_METHOD": state.get("http_method", "POST"),
         "SLA_P95_MS": str(state.get("sla_p95_ms", 3000.0)),
         "BREAKPOINT_P95_MS": str(state.get("breakpoint_p95_ms", 30000.0)),
+        "ABORT_ERR_RATE": str(state.get("max_error_rate", 0.01)),
         "EXPECTED_STATUS": state.get("expected_status", "200"),
     }
     if state.get("needs_host_resolve") and state.get("target_host") and state.get("resolve_ip"):
@@ -170,241 +186,18 @@ def _build_base_env(state: StressTestState) -> Dict[str, str]:
     return env
 
 
-class ExtraContextExtraction(BaseModel):
-    """Structured overrides and analysis notes extracted from free-text user notes or Q&A."""
-
-    architecture_flavor: Optional[str] = None
-    active_workers: Optional[int] = None
-    skip_grafana: Optional[bool] = None
-    execution_mode: Optional[Literal["vm", "local"]] = None
-    request_timeout_sec: Optional[int] = None
-    target_rpm: Optional[float] = None
-    sla_p95_ms: Optional[float] = None
-    breakpoint_p95_ms: Optional[float] = None
-    cool_down_sec: Optional[float] = None
-    interactive_approval: Optional[bool] = None
-    remote_media_dir: Optional[str] = None
-    local_media_dir: Optional[str] = None
-    issue_iid: Optional[int] = None
-    project_id: Optional[str] = None
-    previous_rpm: Optional[float] = None
-    previous_note_url: Optional[str] = None
-    upload_grafana_to_gitlab: Optional[bool] = None
-    verify_gitlab_markdown: Optional[bool] = None
-    resolve_ip: Optional[str] = None
-    analysis_summary: str = ""
-
-    def to_overrides_dict(self) -> Dict[str, Any]:
-        """Return non-null config overrides suitable for StartRunRequest / StressTestState."""
-        data = self.model_dump(exclude={"analysis_summary"}, exclude_none=True)
-        return {k: v for k, v in data.items() if v != ""}
-
-    def describe_persian(self) -> List[str]:
-        """Return concise Persian pills describing extracted config overrides."""
-        labels: List[str] = []
-        if self.architecture_flavor:
-            labels.append(f"بستر: {self.architecture_flavor}")
-        if self.execution_mode:
-            labels.append("محیط: سیستم محلی" if self.execution_mode == "local" else "محیط: ماشین مجازی (VM)")
-        if self.target_rpm is not None:
-            labels.append(f"نرخ هدف: {self.target_rpm:g} RPM")
-        if self.sla_p95_ms is not None:
-            labels.append(f"SLA (p95): {self.sla_p95_ms / 1000.0:g}s")
-        if self.breakpoint_p95_ms is not None:
-            labels.append(f"نقطه شکست: {self.breakpoint_p95_ms / 1000.0:g}s")
-        if self.request_timeout_sec is not None:
-            labels.append(f"تایم‌اوت: {self.request_timeout_sec}s")
-        if self.cool_down_sec is not None:
-            labels.append(f"خنک‌سازی: {self.cool_down_sec:g}s")
-        if self.active_workers is not None:
-            labels.append(f"ورکرهای فعال: {self.active_workers}")
-        if self.skip_grafana is not None:
-            labels.append("گرافانا: غیرفعال" if self.skip_grafana else "گرافانا: فعال (فاز ۶)")
-        if self.interactive_approval is not None:
-            labels.append("تایید دستی: فعال" if self.interactive_approval else "تایید دستی: خودکار")
-        if self.remote_media_dir:
-            labels.append(f"مسیر مدیا VM: {self.remote_media_dir}")
-        if self.local_media_dir:
-            labels.append(f"مسیر مدیا محلی: {self.local_media_dir}")
-        if self.issue_iid:
-            labels.append(f"ایشو گیت‌لب: #{self.issue_iid}")
-        if self.project_id:
-            labels.append(f"پروژه گیت‌لب: {self.project_id}")
-        if self.previous_rpm is not None:
-            labels.append(f"نرخ سابقه: {self.previous_rpm:g} RPM")
-        if self.previous_note_url:
-            labels.append("لینک مقایسه: ثبت شد")
-        if self.upload_grafana_to_gitlab:
-            labels.append("آپلود تصاویر در گیت‌لب: فعال")
-        if self.verify_gitlab_markdown:
-            labels.append("تایید رندر GLFM گیت‌لب: فعال")
-        return labels
-
-
-_DIGITS_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-
-
-def _extract_deterministic_context(raw: str) -> ExtraContextExtraction:
-    """Fast regex/keyword extraction fallback for Persian & English test configuration notes."""
-    norm = raw.translate(_DIGITS_TRANS)
-    lower = norm.lower()
-
-    workers: Optional[int] = None
-    m_work = re.search(r"(\d+)\s*(?:تا\s*)?(?:ورکر|worker|workers)", lower) or re.search(
-        r"(?:ورکر\w*|worker\w*)[^\d\n]{0,16}(\d+)", lower
-    )
-    if m_work:
-        workers = int(m_work.group(1))
-
-    timeout_sec: Optional[int] = None
-    m_to = re.search(r"(?:تایم[‌\s\-]?اوت|timeout)[^\d\n]{0,16}(\d+)", lower)
-    if m_to:
-        timeout_sec = int(m_to.group(1))
-
-    target_rpm: Optional[float] = None
-    m_rpm = re.search(r"(?:نرخ\s*هدف|target[\s_]*rpm|rpm\s*هدف)[^\d\n]{0,16}(\d+(?:\.\d+)?)", lower) or re.search(
-        r"(\d+(?:\.\d+)?)\s*rpm\b", lower
-    )
-    if m_rpm and not re.search(r"(?:قبلی|previous|سابقه)\s*[^\d\n]{0,12}" + re.escape(m_rpm.group(1)), lower):
-        target_rpm = float(m_rpm.group(1))
-
-    sla_p95_ms: Optional[float] = None
-    m_sla = re.search(r"(?:sla|تاخیر\s*مجاز|p95)[^\d\n]{0,18}(\d+(?:\.\d+)?)\s*(ms|s|ثانیه|میلی)?", lower)
-    if m_sla:
-        val = float(m_sla.group(1))
-        unit = (m_sla.group(2) or "").strip()
-        if unit in {"s", "ثانیه"} or (not unit and val <= 30):
-            sla_p95_ms = val * 1000.0
-        else:
-            sla_p95_ms = val
-
-    breakpoint_ms: Optional[float] = None
-    m_bp = re.search(r"(?:نقطه\s*شکست|breakpoint)[^\d\n]{0,16}(\d+(?:\.\d+)?)\s*(ms|s|ثانیه|میلی)?", lower)
-    if m_bp:
-        val = float(m_bp.group(1))
-        unit = (m_bp.group(2) or "").strip()
-        breakpoint_ms = val * 1000.0 if (unit in {"s", "ثانیه"} or (not unit and val <= 300)) else val
-
-    cool_down_sec: Optional[float] = None
-    m_cd = re.search(r"(?:خنک[‌\s]?سازی|cool[_\s-]?down)[^\d\n]{0,16}(\d+(?:\.\d+)?)", lower)
-    if m_cd:
-        cool_down_sec = float(m_cd.group(1))
-
-    arch: Optional[str] = None
-    if any(k in lower for k in ("کندویی غیر", "غیر رمز", "unencrypted")):
-        arch = "کندویی غیر رمزنگاری‌شده"
-    elif any(k in lower for k in ("کندویی رمز", "encrypted")):
-        arch = "کندویی رمزنگاری‌شده"
-    elif any(k in lower for k in ("cerebro", "بک مشترک")):
-        arch = "بک مشترک (Cerebro)"
-    elif "کانتینری مستقل" in lower:
-        arch = "کانتینری مستقل"
-
-    skip_graf: Optional[bool] = None
-    if any(k in lower for k in ("بدون گرافانا", "گرافانا ندارد", "گرافانا نداریم", "گرافانا غیرفعال", "skip grafana", "no grafana")):
-        skip_graf = True
-    elif any(k in lower for k in ("گرافانا فعال", "با گرافانا", "گرافانا بگیریم")):
-        skip_graf = False
-
-    interactive: Optional[bool] = None
-    if any(k in lower for k in ("تایید خودکار", "بدون تایید دستی", "بدون مکث", "auto approve")):
-        interactive = False
-    elif any(k in lower for k in ("تایید دستی", "توقف تایید", "hitl")):
-        interactive = True
-
-    exec_mode: Optional[Literal["vm", "local"]] = None
-    if any(k in lower for k in ("حالت محلی", "از سیستم خودم", "اجرای محلی", "local mode")):
-        exec_mode = "local"
-    elif any(k in lower for k in ("روی vm", "ماشین مجازی", "vm mode")):
-        exec_mode = "vm"
-
-    issue_iid: Optional[int] = None
-    m_iss = re.search(r"(?:ایشو|شماره\s*ایشو|issue|work_items/)[^\d#\n]{0,12}#?(\d+)", lower) or re.search(
-        r"(?:^|\s)#(\d{2,6})\b", lower
-    )
-    if m_iss:
-        issue_iid = int(m_iss.group(1))
-
-    project_id: Optional[str] = None
-    m_proj = re.search(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", norm)
-    if m_proj and not m_proj.group(1).startswith("http"):
-        project_id = m_proj.group(1)
-
-    prev_note_url: Optional[str] = None
-    m_url = re.search(r"(https?://\S+#note_\d+)", norm)
-    if m_url:
-        prev_note_url = m_url.group(1).rstrip(").,;\"'")
-
-    prev_rpm: Optional[float] = None
-    m_prpm = re.search(r"(?:قبلی|سابقه|previous)[^\d\n]{0,18}(\d+(?:\.\d+)?)\s*(?:rpm)?", lower)
-    if m_prpm:
-        prev_rpm = float(m_prpm.group(1))
-
-    remote_media: Optional[str] = None
-    m_rm = re.search(r"(~\/[A-Za-z0-9_./-]+)", norm)
-    if m_rm:
-        remote_media = m_rm.group(1).rstrip(").,;\"'")
-
-    upload_gl: Optional[bool] = True if any(k in lower for k in ("آپلود گرافانا", "آپلود نمودار", "upload grafana")) else None
-    verify_gl: Optional[bool] = True if any(k in lower for k in ("بررسی glfm", "اعتبارسنجی گیت‌لب", "verify markdown")) else None
-
-    return ExtraContextExtraction(
-        architecture_flavor=arch,
-        active_workers=workers,
-        skip_grafana=skip_graf,
-        execution_mode=exec_mode,
-        request_timeout_sec=timeout_sec,
-        target_rpm=target_rpm,
-        sla_p95_ms=sla_p95_ms,
-        breakpoint_p95_ms=breakpoint_ms,
-        cool_down_sec=cool_down_sec,
-        interactive_approval=interactive,
-        remote_media_dir=remote_media,
-        issue_iid=issue_iid,
-        project_id=project_id,
-        previous_rpm=prev_rpm,
-        previous_note_url=prev_note_url,
-        upload_grafana_to_gitlab=upload_gl,
-        verify_gitlab_markdown=verify_gl,
-        analysis_summary=raw,
-    )
-
-
-def extract_extra_context(text: str, use_llm: bool = True) -> ExtraContextExtraction:
-    """Parse free-text supplementary notes or Q&A answers into execution overrides and infra context."""
-    raw = (text or "").strip()
-    if not raw:
-        return ExtraContextExtraction()
-
-    base = _extract_deterministic_context(raw)
-
-    if use_llm:
-        try:
-            cfg = load_llm_config()
-            if cfg.api_key:
-                llm = get_llm(role="analyst").with_structured_output(ExtraContextExtraction)
-                prompt = (
-                    "Extract any explicit stress-test execution overrides and clean Persian infrastructure notes "
-                    "from this user text / interactive Q&A answers. Valid architecture_flavor values: "
-                    "'کندویی غیر رمزنگاری‌شده', 'کندویی رمزنگاری‌شده', 'بک مشترک (Cerebro)', 'کانتینری مستقل'. "
-                    "Only set override fields when stated or clearly implied by a selected preset; preserve remaining notes concisely in Persian.\n\n"
-                    f"USER INPUT:\n{raw}"
-                )
-                ai_res = llm.invoke(prompt)
-                if isinstance(ai_res, ExtraContextExtraction):
-                    merged: Dict[str, Any] = {}
-                    for fname in ExtraContextExtraction.model_fields:
-                        if fname == "analysis_summary":
-                            continue
-                        ai_val = getattr(ai_res, fname)
-                        base_val = getattr(base, fname)
-                        merged[fname] = ai_val if ai_val is not None else base_val
-                    merged["analysis_summary"] = (ai_res.analysis_summary or "").strip() or raw
-                    return ExtraContextExtraction(**merged)
-        except Exception:
-            pass
-
-    return base
+def _extract_failure_detail(res: K6RunResult) -> str:
+    """Format concise error rate, HTTP codes, and abortOnFail marker for logs/reports."""
+    m = res.metrics
+    err_rate = m.error_rate if m else 1.0
+    raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
+    codes = [str(c) for c in sorted(set(raw_codes))]
+    parts = [f"{err_rate * 100:.2f}% error"]
+    if codes:
+        parts.append(f"HTTP {', '.join(codes)}")
+    if res.aborted_early:
+        parts.append("abortOnFail")
+    return " (" + " | ".join(parts) + ")"
 
 
 def _history_entry(
@@ -470,62 +263,6 @@ def _summarize_failures(history: List[Dict[str, Any]], limit: int = 8) -> str:
             if len(lines) >= limit:
                 return "\n".join(lines)
     return "\n".join(lines)
-
-
-class GrafanaDataProvider:
-    """Pluggable monitoring provider interface (manual screenshots today; Prometheus/Grafana API hook later)."""
-
-    mode: str = "manual_images"
-
-    def fetch_metrics(self, service_name: str, grafana_window: str) -> Optional[Dict[str, Any]]:
-        return None
-
-
-class PrometheusGrafanaProvider(GrafanaDataProvider):
-    """Future Prometheus/Grafana HTTP API adapter activated once PROMETHEUS_URL / GRAFANA_API_URL are set."""
-
-    mode: str = "prometheus_grafana_api"
-
-    def __init__(self, api_url: str, token: str = "") -> None:
-        self.api_url = api_url.rstrip("/")
-        self.token = token
-
-    def fetch_metrics(self, service_name: str, grafana_window: str) -> Optional[Dict[str, Any]]:
-        # Hook reserved for instant/range PromQL queries (container CPU, Cgroup/Process RAM, Swap, Load 1m)
-        return None
-
-
-def _get_grafana_provider() -> GrafanaDataProvider:
-    api_url = (os.getenv("PROMETHEUS_URL") or os.getenv("GRAFANA_API_URL") or "").strip()
-    token = (os.getenv("GRAFANA_API_TOKEN") or os.getenv("PROMETHEUS_TOKEN") or "").strip()
-    if api_url:
-        return PrometheusGrafanaProvider(api_url=api_url, token=token)
-    return GrafanaDataProvider()
-
-
-def _classify_grafana_bucket(path_str: str) -> str:
-    name = Path(path_str).name.lower()
-    if any(tok in name for tok in ("smoke", "3-5", "3vus", "p3_smoke")):
-        return "smoke"
-    if any(tok in name for tok in ("step", "ramp", "p3_ramp")):
-        return "ramping"
-    if any(tok in name for tok in ("stable", "sustained", "p4", "arrival")):
-        return "sustained"
-    if any(tok in name for tok in ("natural", "p5")):
-        return "natural"
-    return "general"
-
-
-def _match_phase_bucket(phase: str) -> str:
-    if "smoke" in phase:
-        return "smoke"
-    if "ramping" in phase and "arrival" not in phase:
-        return "ramping"
-    if "phase4" in phase or "sustained" in phase:
-        return "sustained"
-    if "phase5" in phase or "natural" in phase:
-        return "natural"
-    return "general"
 
 
 def build_stress_test_graph(
@@ -761,10 +498,7 @@ def build_stress_test_graph(
             "history": [_history_entry("phase1_sanity_1x1", res, "تست سلامت (1×1)", t_start, t_end)]
         }
         if not passed:
-            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
-            codes = [str(c) for c in sorted(set(raw_codes))]
-            err_pct = (m.error_rate * 100.0) if m else 100.0
-            detail = f" ({err_pct:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + ")"
+            detail = _extract_failure_detail(res)
             _log(state, "phase1_sanity_1x1", f"BLOCKED{detail}")
             updates["status"] = "BLOCKED"
             updates["error_message"] = f"Phase 1 (1x1) sanity test failed{detail}."
@@ -780,10 +514,7 @@ def build_stress_test_graph(
             "history": [_history_entry("phase2_light_5x5", res, "تست همزمانی سبک (۵ کاربر، هرکدام ۵ تکرار)", t_start, t_end)]
         }
         if not passed:
-            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
-            codes = [str(c) for c in sorted(set(raw_codes))]
-            err_pct = (m.error_rate * 100.0) if m else 100.0
-            detail = f" ({err_pct:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + ")"
+            detail = _extract_failure_detail(res)
             _log(state, "phase2_light_5x5", f"BLOCKED{detail}")
             updates["status"] = "BLOCKED"
             updates["error_message"] = f"Phase 2 (5 VUs × 5 iterations) light concurrency failed{detail}."
@@ -797,10 +528,11 @@ def build_stress_test_graph(
         _cool_down(state)
         m = res.metrics
         sla = float(state.get("sla_p95_ms", 3000.0))
+        max_err = float(state.get("max_error_rate", 0.01))
         p95 = m.p95_ms if m else 999999.0
         err = m.error_rate if m else 1.0
-        path: Literal["A", "B"] = "B" if (p95 <= sla and err < 0.01) else "A"
-        _log(state, "phase3_smoke_3_5", f"Decision smoke_path={path} (p95={p95:.1f}ms, sla={sla:.1f}ms, err={err*100:.2f}%)")
+        path: Literal["A", "B"] = "B" if (p95 <= sla and err < max_err) else "A"
+        _log(state, "phase3_smoke_3_5", f"Decision smoke_path={path} (p95={p95:.1f}ms, sla={sla:.1f}ms, err={err*100:.2f}%, max_err={max_err*100:.2f}%)")
         updates: Dict[str, Any] = {
             "smoke_p95_ms": p95,
             "smoke_error_rate": err,
@@ -816,10 +548,8 @@ def build_stress_test_graph(
                 )
             ],
         }
-        if not m or m.total_requests == 0 or err >= 0.01 or res.aborted_early:
-            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
-            codes = [str(c) for c in sorted(set(raw_codes))]
-            detail = f" ({err*100:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + (" | abortOnFail" if res.aborted_early else "") + ")"
+        if not m or m.total_requests == 0 or err >= max_err or res.aborted_early:
+            detail = _extract_failure_detail(res)
             _log(state, "phase3_smoke_3_5", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
             updates["status"] = "BLOCKED"
             updates["error_message"] = f"Phase 3 (3 VUs × 5m) smoke test stopped/failed{detail}."
@@ -834,9 +564,10 @@ def build_stress_test_graph(
         _cool_down(state)
 
         sla = float(state.get("sla_p95_ms", 3000.0))
+        max_err = float(state.get("max_error_rate", 0.01))
         stepped: Optional[SteppedAnalysisResult] = None
         if res.csv_path and res.csv_path.exists():
-            stepped = slice_ramping_csv(res.csv_path, stages=stages, sla_p95_ms=sla)
+            stepped = slice_ramping_csv(res.csv_path, stages=stages, sla_p95_ms=sla, max_error_rate=max_err)
 
         max_rpm = stepped.max_observed_rpm if stepped else (res.metrics.rpm if res.metrics else 0.0)
         cand_rpm = stepped.candidate_rpm if (stepped and stepped.candidate_rpm) else round(max_rpm * 0.85, 2)
@@ -865,11 +596,10 @@ def build_stress_test_graph(
                 )
             ],
         }
-        err_r = res.metrics.error_rate if res.metrics else 1.0
-        if err_r >= 0.01 or res.aborted_early:
-            raw_codes = res.failed_http_codes or [int(c) for c in re.findall(r"\[STATUS CODE\]\s+(\d+)", res.console_tail or "")]
-            codes = [str(c) for c in sorted(set(raw_codes))]
-            detail = f" ({err_r*100:.2f}% error" + (f" | HTTP {', '.join(codes)}" if codes else "") + (" | abortOnFail" if res.aborted_early else "") + ")"
+        m = res.metrics
+        err_r = m.error_rate if m else 1.0
+        if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
+            detail = _extract_failure_detail(res)
             _log(state, "phase3_ramping_vus", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
             updates["status"] = "BLOCKED"
             updates["error_message"] = f"Phase 3 ramping test aborted/failed{detail}."
@@ -883,11 +613,19 @@ def build_stress_test_graph(
         _cool_down(state)
         m = res.metrics
         sla = float(state.get("sla_p95_ms", 3000.0))
-        passed = bool(m and m.error_rate < 0.01 and m.p95_ms <= sla)
-        return {
+        max_err = float(state.get("max_error_rate", 0.01))
+        err_r = m.error_rate if m else 1.0
+        passed = bool(m and m.total_requests > 0 and err_r < max_err and m.p95_ms <= sla and not res.aborted_early)
+        updates: Dict[str, Any] = {
             "confirm_5_5_passed": passed,
             "history": [_history_entry("phase3_confirm_5_5", res, "تایید همزمانی متوسط (`5 VUs × 5m`)", t_start, t_end)],
         }
+        if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
+            detail = _extract_failure_detail(res)
+            _log(state, "phase3_confirm_5_5", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
+            updates["status"] = "BLOCKED"
+            updates["error_message"] = f"Phase 3 (5 VUs × 5m) confirmation test aborted/failed{detail}."
+        return updates
 
     def phase3_confirm_10_10_node(state: StressTestState) -> Dict[str, Any]:
         _maybe_approve_step(state, "phase3_confirm_10_10", {"vus": 10, "duration": "10m"})
@@ -895,9 +633,18 @@ def build_stress_test_graph(
         env.update({"SCENARIO_TYPE": "constant_vus", "VUS": "10", "DURATION": "10m"})
         res, t_start, t_end = _run_stage(state, "p3_confirm_10vus_10m", env, collect_csv=False)
         _cool_down(state)
-        return {
+        m = res.metrics
+        max_err = float(state.get("max_error_rate", 0.01))
+        err_r = m.error_rate if m else 1.0
+        updates: Dict[str, Any] = {
             "history": [_history_entry("phase3_confirm_10_10", res, "تایید همزمانی بالا (`10 VUs × 10m`)", t_start, t_end)]
         }
+        if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
+            detail = _extract_failure_detail(res)
+            _log(state, "phase3_confirm_10_10", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
+            updates["status"] = "BLOCKED"
+            updates["error_message"] = f"Phase 3 (10 VUs × 10m) confirmation test aborted/failed{detail}."
+        return updates
 
     def phase4_sustained_node(state: StressTestState) -> Dict[str, Any]:
         attempt = int(state.get("phase4_attempts", 0)) + 1
@@ -922,16 +669,18 @@ def build_stress_test_graph(
 
         m = res.metrics
         sla = float(state.get("sla_p95_ms", 3000.0))
+        max_err = float(state.get("max_error_rate", 0.01))
+        max_slope = float(state.get("max_latency_slope_ratio", 0.25))
         slope_ok = True
         slope_info: Dict[str, Any] = {}
         if res.csv_path and res.csv_path.exists():
-            slope = analyze_sustained_slope(res.csv_path)
+            slope = analyze_sustained_slope(res.csv_path, max_growth_ratio=max_slope)
             slope_ok = slope.is_stable
             slope_info = asdict(slope)
 
         passed = bool(
             m
-            and m.error_rate < 0.01
+            and m.error_rate < max_err
             and m.p95_ms <= sla
             and m.dropped_iterations == 0
             and slope_ok
@@ -983,12 +732,21 @@ def build_stress_test_graph(
             }
         )
         res, t_start, t_end = _run_stage(state, "p5_natural_traffic", env, collect_csv=False)
-        return {
+        m = res.metrics
+        max_err = float(state.get("max_error_rate", 0.01))
+        err_r = m.error_rate if m else 1.0
+        updates: Dict[str, Any] = {
             "phase5_executed": True,
             "history": [
                 _history_entry("phase5_ramping_arrival_rate", res, "شبیه‌سازی ترافیک طبیعی (`ramping-arrival-rate`)", t_start, t_end)
             ],
         }
+        if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
+            detail = _extract_failure_detail(res)
+            _log(state, "phase5_ramping_arrival_rate", f"BLOCKED{detail} -> routing to Grafana root-cause analysis")
+            updates["status"] = "BLOCKED"
+            updates["error_message"] = f"Phase 5 natural traffic simulation aborted/failed{detail}."
+        return updates
 
     def phase6_grafana_node(state: StressTestState) -> Dict[str, Any]:
         history = state.get("history") or []
@@ -1106,44 +864,17 @@ def build_stress_test_graph(
         # Optional Vision analysis if screenshots provided and configured model supports vision
         if img_paths and supports_vision(role="analyst") and not notes:
             _log(state, "phase6_grafana", f"Running Vision root-cause analysis on {len(img_paths)} image(s)...")
-            infra_parts: List[str] = []
-            if state.get("active_workers"):
-                infra_parts.append(f"Active service workers: {state['active_workers']} per container.")
-            if state.get("infra_notes"):
-                infra_parts.append(f"Additional infrastructure context: {state['infra_notes']}.")
-            infra_hint = (" " + " ".join(infra_parts)) if infra_parts else ""
-            win_hint = f" Inspection window: {grafana_window}." if grafana_window else ""
-            fail_hint = f" Observed k6 error events:\n{failure_summary}\n" if failure_summary else ""
-
-            content_parts: List[Any] = [
-                {
-                    "type": "text",
-                    "text": (
-                        "Analyze these Grafana container screenshots concisely in Persian for root-cause performance correlation:\n"
-                        "1) Start with a single 2-line Persian executive summary (without listing per-container stats inside this first paragraph).\n"
-                        "2) State Load Balancer symmetry explicitly (e.g. 'توازن بار بین هر N کانتینر برقرار است' OR 'عدم تقارن لودبالانسر: فقط روی کانتینر ...').\n"
-                        "3) List EVERY visible container as one structured bullet per line using this EXACT format so the report builder converts it into a clean RTL table:\n"
-                        "   * **کانتینر <name>:** CPU میانگین <avg>% / بیشینه <max>% | Cgroup Memory بیشینه <cg>% | Process Memory بیشینه <pm>% | وضعیت: <concise Persian status/event>\n"
-                        "4) Correlate any sudden Cgroup/Process Memory drops or >=90% saturation with k6 error timestamps.\n"
-                        "5) Provide 1-2 non-boilerplate remediation actions strictly grounded in the evidence (never ask to fix LB if LB is already balanced).\n"
-                        + infra_hint
-                        + win_hint
-                        + fail_hint
-                        + " IMPORTANT GLFM RULES: Every bullet MUST start with a Persian word, use ASCII '1. ', '2. ' for numbered items, and do NOT use backticks or ** inside {+...+} or {-...-}."
-                    ),
-                }
-            ]
-            for p_str in img_paths:
-                p = Path(p_str)
-                if p.exists():
-                    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-                    mime, _ = mimetypes.guess_type(p.name)
-                    content_parts.append(
-                        {"type": "image_url", "image_url": {"url": f"data:{mime or 'image/png'};base64,{b64}"}}
-                    )
             try:
-                llm = get_llm(role="analyst")
-                notes = extract_text(llm.invoke([HumanMessage(content=content_parts)])).strip()
+                notes, structured_brief = analyze_grafana_screenshots(
+                    img_paths=img_paths,
+                    grafana_window=grafana_window,
+                    failure_summary=failure_summary,
+                    active_workers=state.get("active_workers"),
+                    infra_notes=str(state.get("infra_notes") or ""),
+                    llm_client=get_llm(role="analyst"),
+                )
+                if structured_brief and not resource_brief:
+                    resource_brief = structured_brief
                 _log(state, "phase6_grafana", f"Vision analysis succeeded ({len(img_paths)} images)")
             except Exception as exc:
                 notes = f"تحلیل خودکار تصویر ناموفق بود ({exc})؛ نیازمند بررسی دستی."
@@ -1315,6 +1046,7 @@ def build_stress_test_graph(
             test_runs=test_runs or None,
             precheck_runs=precheck_runs or None,
             sla_p95_ms=float(state.get("sla_p95_ms", 3000.0)),
+            max_error_rate=float(state.get("max_error_rate", 0.01)),
             skip_grafana=bool(state.get("skip_grafana", False)),
             active_workers=state.get("active_workers"),
             infra_notes=str(state.get("infra_notes") or ""),
@@ -1339,13 +1071,35 @@ def build_stress_test_graph(
             "final_report_md": res["sanitized_markdown"],
             "preview_path": res["preview_path"],
             "glfm_violations": res["violations"],
-            "status": "BLOCKED" if state.get("status") == "BLOCKED" else "COMPLETED",
+            "status": state.get("status") if state.get("status") in {"BLOCKED", "FAILED"} else "COMPLETED",
         }
 
+    def _guarded_node(node_name: str, fn: Callable[[StressTestState], Dict[str, Any]]) -> Callable[[StressTestState], Dict[str, Any]]:
+        """Protect graph nodes against unhandled runtime crashes while preserving GraphInterrupt."""
+        def _wrapped(state: StressTestState) -> Dict[str, Any]:
+            try:
+                return fn(state)
+            except GraphInterrupt:
+                raise
+            except UserCancelledError as exc:
+                msg = mask_sensitive_text(str(exc))
+                _log(state, node_name, f"CANCELLED: {msg}")
+                return {"status": "BLOCKED", "error_message": msg}
+            except Exception as exc:
+                msg = mask_sensitive_text(f"{node_name} failed: {exc}")
+                _log(state, node_name, f"ERROR: {msg}")
+                terminal = "BLOCKED" if _has_load_history(state) else "FAILED"
+                return {"status": terminal, "error_message": msg}
+
+        return _wrapped
+
     # --- Routing helpers ---
+    def _is_halted(state: StressTestState) -> bool:
+        return state.get("status") in {"BLOCKED", "FAILED"}
+
     def _route_if_blocked(next_node: str):
         def _fn(state: StressTestState) -> str:
-            return "blocked" if state.get("status") == "BLOCKED" else next_node
+            return "blocked" if _is_halted(state) else next_node
         return _fn
 
     def _has_load_history(state: StressTestState) -> bool:
@@ -1356,38 +1110,46 @@ def build_stress_test_graph(
 
     def _route_post_load_or_blocked(next_node: str):
         def _fn(state: StressTestState) -> str:
-            if state.get("status") == "BLOCKED":
+            if _is_halted(state):
                 return "phase6_grafana" if _has_load_history(state) else "blocked"
             return next_node
         return _fn
 
     def _route_after_smoke(state: StressTestState) -> str:
-        if state.get("status") == "BLOCKED":
+        if _is_halted(state):
             return "phase6_grafana" if _has_load_history(state) else "blocked"
         return "ramping"
 
     def _route_after_ramping(state: StressTestState) -> str:
-        if state.get("status") == "BLOCKED":
-            return "phase6_grafana"
+        if _is_halted(state):
+            return "phase6_grafana" if _has_load_history(state) else "blocked"
         if state.get("smoke_path") == "B":
             return "confirm_5_5"
         return "phase4_sustained"
 
     def _route_after_5_5(state: StressTestState) -> str:
+        if _is_halted(state):
+            return "phase6_grafana" if _has_load_history(state) else "blocked"
         if state.get("confirm_5_5_passed") and state.get("ramping_completed_all"):
             return "confirm_10_10"
+        return "phase4_sustained"
+
+    def _route_after_10_10(state: StressTestState) -> str:
+        if _is_halted(state):
+            return "phase6_grafana" if _has_load_history(state) else "blocked"
         return "phase4_sustained"
 
     def _is_chronic_sla_latency_breach(state: StressTestState) -> bool:
         """Return True when the service consistently breaches SLA p95 without errors, making Phase 4 retries futile."""
         sla = float(state.get("sla_p95_ms", 3000.0))
+        max_err = float(state.get("max_error_rate", 0.01))
         summary = state.get("sustained_summary") or {}
         sustained_p95 = float(summary.get("p95_ms", 0.0))
         err_rate = float(summary.get("error_rate", 1.0))
         dropped = int(summary.get("dropped_iterations", 0))
 
         # Keep retrying if there were errors or dropped iterations (reducing load can still fix reliability).
-        if sustained_p95 <= sla or err_rate >= 0.01 or dropped > 0:
+        if sustained_p95 <= sla or err_rate >= max_err or dropped > 0:
             return False
 
         stepped = state.get("stepped_result") or {}
@@ -1403,6 +1165,8 @@ def build_stress_test_graph(
         return breach_count >= 3
 
     def _route_after_phase4(state: StressTestState) -> str:
+        if _is_halted(state):
+            return "phase6_grafana"
         if state.get("sustained_passed"):
             gate = float(state.get("phase5_gate_rpm", 200.0))
             sustained_rpm = float((state.get("sustained_summary") or {}).get("rpm") or state.get("candidate_rpm", 0.0))
@@ -1418,22 +1182,26 @@ def build_stress_test_graph(
         return "phase7_report" if state.get("grafana_complete") else "phase6_grafana"
 
     builder = StateGraph(StressTestState)
-    builder.add_node("phase0_parse_curl", phase0_parse_curl_node)
+    builder.add_node("phase0_parse_curl", _guarded_node("phase0_parse_curl", phase0_parse_curl_node))
     builder.add_node("vm_connectivity", vm_subgraph)
-    builder.add_node("phase0_contract_probe", phase0_contract_probe_node)
-    builder.add_node("phase1_sanity", phase1_sanity_node)
-    builder.add_node("phase2_light", phase2_light_concurrency_node)
-    builder.add_node("phase3_smoke", phase3_smoke_node)
-    builder.add_node("phase3_ramping", phase3_ramping_node)
-    builder.add_node("phase3_confirm_5_5", phase3_confirm_5_5_node)
-    builder.add_node("phase3_confirm_10_10", phase3_confirm_10_10_node)
-    builder.add_node("phase4_sustained", phase4_sustained_node)
-    builder.add_node("phase5_natural", phase5_natural_traffic_node)
-    builder.add_node("phase6_grafana", phase6_grafana_node)
-    builder.add_node("phase7_report", phase7_report_node)
+    builder.add_node("phase0_contract_probe", _guarded_node("phase0_contract_probe", phase0_contract_probe_node))
+    builder.add_node("phase1_sanity", _guarded_node("phase1_sanity", phase1_sanity_node))
+    builder.add_node("phase2_light", _guarded_node("phase2_light", phase2_light_concurrency_node))
+    builder.add_node("phase3_smoke", _guarded_node("phase3_smoke", phase3_smoke_node))
+    builder.add_node("phase3_ramping", _guarded_node("phase3_ramping", phase3_ramping_node))
+    builder.add_node("phase3_confirm_5_5", _guarded_node("phase3_confirm_5_5", phase3_confirm_5_5_node))
+    builder.add_node("phase3_confirm_10_10", _guarded_node("phase3_confirm_10_10", phase3_confirm_10_10_node))
+    builder.add_node("phase4_sustained", _guarded_node("phase4_sustained", phase4_sustained_node))
+    builder.add_node("phase5_natural", _guarded_node("phase5_natural", phase5_natural_traffic_node))
+    builder.add_node("phase6_grafana", _guarded_node("phase6_grafana", phase6_grafana_node))
+    builder.add_node("phase7_report", _guarded_node("phase7_report", phase7_report_node))
 
     builder.add_edge(START, "phase0_parse_curl")
-    builder.add_edge("phase0_parse_curl", "vm_connectivity")
+    builder.add_conditional_edges(
+        "phase0_parse_curl",
+        _route_if_blocked("vm_connectivity"),
+        {"vm_connectivity": "vm_connectivity", "blocked": END},
+    )
     builder.add_conditional_edges(
         "vm_connectivity",
         _route_if_blocked("phase0_contract_probe"),
@@ -1462,14 +1230,18 @@ def build_stress_test_graph(
     builder.add_conditional_edges(
         "phase3_ramping",
         _route_after_ramping,
-        {"confirm_5_5": "phase3_confirm_5_5", "phase4_sustained": "phase4_sustained", "phase6_grafana": "phase6_grafana"},
+        {"confirm_5_5": "phase3_confirm_5_5", "phase4_sustained": "phase4_sustained", "phase6_grafana": "phase6_grafana", "blocked": END},
     )
     builder.add_conditional_edges(
         "phase3_confirm_5_5",
         _route_after_5_5,
-        {"confirm_10_10": "phase3_confirm_10_10", "phase4_sustained": "phase4_sustained"},
+        {"confirm_10_10": "phase3_confirm_10_10", "phase4_sustained": "phase4_sustained", "phase6_grafana": "phase6_grafana", "blocked": END},
     )
-    builder.add_edge("phase3_confirm_10_10", "phase4_sustained")
+    builder.add_conditional_edges(
+        "phase3_confirm_10_10",
+        _route_after_10_10,
+        {"phase4_sustained": "phase4_sustained", "phase6_grafana": "phase6_grafana", "blocked": END},
+    )
     builder.add_conditional_edges(
         "phase4_sustained",
         _route_after_phase4,

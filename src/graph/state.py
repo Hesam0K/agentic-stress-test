@@ -16,12 +16,14 @@ class StressTestState(TypedDict, total=False):
     service_name: str
     architecture_flavor: str
 
-    # Inputs & SLA config
+    # Inputs & SLA config (Farashenasa defaults, configurable per product)
     curl_command: str
     target_rpm: float
     phase5_gate_rpm: float
     sla_p95_ms: float
     breakpoint_p95_ms: float
+    max_error_rate: float
+    max_latency_slope_ratio: float
     execution_mode: Literal["vm", "local"]
     remote_media_dir: str
     local_media_dir: str

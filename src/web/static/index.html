@@ -891,9 +891,18 @@
         <!-- Optional Manual Fine-Tuning Drawer (Collapsed by default) -->
         <details class="manual-box" id="advDetails">
           <summary id="advSummary">
-            <span>مشاهده یا ویرایش دستی فیلدهای فنی (اختیاری — در حالت عادی نیازی به تغییر نیست)</span>
-            <span style="font-size:0.76rem;color:var(--muted);" id="advSummaryPill">200 RPM | SLA 3s | HITL روشن</span>
+            <span>مشاهده یا ویرایش دستی فیلدهای فنی و معیارهای پذیرش محصول (اختیاری)</span>
+            <span style="font-size:0.76rem;color:var(--muted);" id="advSummaryPill">200 RPM | SLA 3s | خطا &lt; 1% | HITL روشن</span>
           </summary>
+
+          <div style="margin-bottom:12px;">
+            <span class="field-label" style="margin-bottom:6px;">پروفایل آماده معیار پذیرش محصول (اختیاری — پیش‌فرض روی استاندارد فراشناسا تنظیم شده است)</span>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+              <button type="button" class="secondary" style="font-size:0.78rem;padding:5px 10px;" onclick="applyPolicyPreset('farashenasa')">پیش‌فرض فراشناسا (SLA 3s | خطا 1% | 200 RPM)</button>
+              <button type="button" class="secondary" style="font-size:0.78rem;padding:5px 10px;" onclick="applyPolicyPreset('low_latency')">سرویس سریع Core (SLA 1s | خطا 0.5% | 300 RPM)</button>
+              <button type="button" class="secondary" style="font-size:0.78rem;padding:5px 10px;" onclick="applyPolicyPreset('strict')">سرویس فوق‌حساس (SLA 0.5s | خطا 0.1% | 300 RPM)</button>
+            </div>
+          </div>
 
           <div class="grid-2">
             <div>
@@ -940,6 +949,17 @@
             <div>
               <label class="field-label" for="f_cooldown">خنک‌سازی (sec)</label>
               <input id="f_cooldown" type="number" value="45" />
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-top:8px;">
+            <div>
+              <label class="field-label" for="f_max_err_pct">سقف خطای مجاز (%)</label>
+              <input id="f_max_err_pct" type="number" step="0.1" min="0" max="100" value="1" onchange="updateSummaryLabel()" />
+            </div>
+            <div>
+              <label class="field-label" for="f_slope_pct">سقف رشد شیب تاخیر پایدار (%)</label>
+              <input id="f_slope_pct" type="number" step="1" min="5" max="200" value="25" />
             </div>
           </div>
 
@@ -1315,6 +1335,8 @@ function applyOverridesToManualForm(ov) {
   if (ov.target_rpm !== undefined) document.getElementById("f_target_rpm").value = ov.target_rpm;
   if (ov.sla_p95_ms !== undefined) document.getElementById("f_sla_p95").value = ov.sla_p95_ms;
   if (ov.breakpoint_p95_ms !== undefined) document.getElementById("f_break_p95").value = ov.breakpoint_p95_ms;
+  if (ov.max_error_rate !== undefined) document.getElementById("f_max_err_pct").value = Number((ov.max_error_rate * 100).toFixed(3));
+  if (ov.max_latency_slope_ratio !== undefined) document.getElementById("f_slope_pct").value = Number((ov.max_latency_slope_ratio * 100).toFixed(1));
   if (ov.cool_down_sec !== undefined) document.getElementById("f_cooldown").value = ov.cool_down_sec;
   if (ov.issue_iid !== undefined) document.getElementById("f_issue").value = ov.issue_iid;
   if (ov.project_id) document.getElementById("f_project").value = ov.project_id;
@@ -1379,12 +1401,22 @@ async function runInterpret(silent) {
   }
 }
 
+function applyPolicyPreset(kind) {
+  const presets = {
+    farashenasa: { target_rpm: 200, sla_p95_ms: 3000, breakpoint_p95_ms: 30000, max_error_rate: 0.01, max_latency_slope_ratio: 0.25 },
+    low_latency: { target_rpm: 300, sla_p95_ms: 1000, breakpoint_p95_ms: 10000, max_error_rate: 0.005, max_latency_slope_ratio: 0.20 },
+    strict: { target_rpm: 300, sla_p95_ms: 500, breakpoint_p95_ms: 5000, max_error_rate: 0.001, max_latency_slope_ratio: 0.15 },
+  };
+  applyOverridesToManualForm(presets[kind] || presets.farashenasa);
+}
+
 function updateSummaryLabel() {
   const rpm = document.getElementById("f_target_rpm").value || "200";
   const slaSec = ((Number(document.getElementById("f_sla_p95").value || 3000)) / 1000).toFixed(1).replace(/\.0$/, "");
+  const errPct = document.getElementById("f_max_err_pct").value || "1";
   const hitl = document.getElementById("f_approval").checked ? "تایید دستی روشن" : "اجرای خودکار";
   const graf = document.getElementById("f_skip_grafana").checked ? " | بدون گرافانا" : "";
-  document.getElementById("advSummaryPill").textContent = `${rpm} RPM | SLA ${slaSec}s | ${hitl}${graf}`;
+  document.getElementById("advSummaryPill").textContent = `${rpm} RPM | SLA ${slaSec}s | خطا < ${errPct}% | ${hitl}${graf}`;
 }
 
 function showNewForm() {
@@ -1530,6 +1562,8 @@ async function startNewRun() {
       phase5_gate_rpm: Number(document.getElementById("f_target_rpm").value || 200),
       sla_p95_ms: Number(document.getElementById("f_sla_p95").value || 3000),
       breakpoint_p95_ms: Number(document.getElementById("f_break_p95").value || 30000),
+      max_error_rate: Math.max(0, Math.min(1, Number(document.getElementById("f_max_err_pct").value || 1) / 100)),
+      max_latency_slope_ratio: Math.max(0.01, Number(document.getElementById("f_slope_pct").value || 25) / 100),
       cool_down_sec: Number(document.getElementById("f_cooldown").value || 45),
       issue_iid: Number(document.getElementById("f_issue").value || 0),
       project_id: document.getElementById("f_project").value.trim(),

@@ -10,6 +10,29 @@ from typing import Any, Dict, List, Optional, Union
 
 import requests
 from dotenv import load_dotenv
+from requests.adapters import HTTPAdapter
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential_jitter
+from urllib3.util.retry import Retry
+
+
+class GitLabAPIError(RuntimeError):
+    """Raised when the GitLab REST API returns an unexpected HTTP error."""
+
+    def __init__(self, status_code: int, message: str, url: str = "") -> None:
+        self.status_code = status_code
+        self.url = url
+        super().__init__(f"GitLab API HTTP {status_code}: {message}")
+
+
+_TRANSIENT_HTTP_ERRORS = (requests.Timeout, requests.ConnectionError)
+
+
+def _raise_for_gitlab_status(resp: requests.Response) -> None:
+    if resp.status_code == 401:
+        raise PermissionError("GitLab authentication failed: invalid or expired GITLAB_TOKEN.")
+    if resp.status_code >= 400:
+        snippet = (resp.text or "")[:300].strip()
+        raise GitLabAPIError(resp.status_code, snippet or resp.reason or "Unknown error", str(resp.url))
 
 
 class GitLabClient:
@@ -41,6 +64,16 @@ class GitLabClient:
         # Bypass local proxies/VPN for intranet GitLab servers
         self.session.trust_env = False
         self.session.verify = self.verify_ssl
+        retry_cfg = Retry(
+            total=3,
+            backoff_factor=0.5,
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD", "OPTIONS", "PUT"}),
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry_cfg)
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
         self.session.headers.update(
             {
                 "PRIVATE-TOKEN": self.private_token,
@@ -59,9 +92,7 @@ class GitLabClient:
     def test_connection(self) -> Dict[str, Any]:
         """Verify GitLab authentication via GET /api/v4/user."""
         resp = self.session.get(self._url("/user"), timeout=self.timeout)
-        if resp.status_code == 401:
-            raise PermissionError("GitLab authentication failed: invalid or expired GITLAB_TOKEN.")
-        resp.raise_for_status()
+        _raise_for_gitlab_status(resp)
         return resp.json()
 
     def get_issue(self, project_id: Union[str, int], issue_iid: Union[str, int]) -> Dict[str, Any]:
@@ -71,7 +102,7 @@ class GitLabClient:
             self._url(f"/projects/{encoded}/issues/{issue_iid}"),
             timeout=self.timeout,
         )
-        resp.raise_for_status()
+        _raise_for_gitlab_status(resp)
         return resp.json()
 
     def get_issue_notes(
@@ -92,7 +123,7 @@ class GitLabClient:
                 params={"per_page": 100, "sort": "asc", "page": page},
                 timeout=self.timeout,
             )
-            resp.raise_for_status()
+            _raise_for_gitlab_status(resp)
             batch = resp.json()
             if not batch:
                 break
@@ -115,14 +146,14 @@ class GitLabClient:
         issue_iid: Union[str, int],
         body: str,
     ) -> Dict[str, Any]:
-        """Create a new comment/note on an issue."""
+        """Create a new comment/note on an issue (no blind POST retry to avoid duplicate notes)."""
         encoded = self.encode_project_id(project_id)
         resp = self.session.post(
             self._url(f"/projects/{encoded}/issues/{issue_iid}/notes"),
             json={"body": body},
             timeout=self.timeout,
         )
-        resp.raise_for_status()
+        _raise_for_gitlab_status(resp)
         return resp.json()
 
     def update_issue_note(
@@ -139,9 +170,15 @@ class GitLabClient:
             json={"body": body},
             timeout=self.timeout,
         )
-        resp.raise_for_status()
+        _raise_for_gitlab_status(resp)
         return resp.json()
 
+    @retry(
+        retry=retry_if_exception_type(_TRANSIENT_HTTP_ERRORS),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=0.5, max=3.0),
+        reraise=True,
+    )
     def upload_file(
         self,
         project_id: Union[str, int],
@@ -156,9 +193,15 @@ class GitLabClient:
                 files={"file": (file_path.name, f, mime or "application/octet-stream")},
                 timeout=max(self.timeout, 60),
             )
-        resp.raise_for_status()
+        _raise_for_gitlab_status(resp)
         return resp.json()
 
+    @retry(
+        retry=retry_if_exception_type(_TRANSIENT_HTTP_ERRORS),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=0.5, max=3.0),
+        reraise=True,
+    )
     def render_markdown(
         self,
         text: str,
@@ -174,6 +217,6 @@ class GitLabClient:
             json=payload,
             timeout=self.timeout,
         )
-        resp.raise_for_status()
+        _raise_for_gitlab_status(resp)
         return resp.json()
 

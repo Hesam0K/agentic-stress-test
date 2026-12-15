@@ -24,6 +24,22 @@ const DELAY_ABORT_ERR = __ENV.DELAY_ABORT_ERR || '60s';
 const DELAY_ABORT_P95 = __ENV.DELAY_ABORT_P95 || '2m';
 const TIMEOUT = __ENV.TIMEOUT || '60s';
 const DATA_DIR = (__ENV.DATA_DIR || '').replace(/\/+$/, '');
+const LICENSE_RETRY_ENABLED = (__ENV.LICENSE_RETRY || 'true').toLowerCase() !== 'false';
+const RETRY_ON_TEXT = __ENV.RETRY_ON_TEXT || 'License verification failed';
+
+function parseDurationMs(raw, fallbackMs) {
+    const s = String(raw || '').trim().toLowerCase();
+    const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s);
+    if (!m) return fallbackMs;
+    const val = Number(m[1]);
+    const unit = m[2] || 'ms';
+    if (unit === 'ms') return val;
+    if (unit === 's') return val * 1000;
+    if (unit === 'm') return val * 60000;
+    if (unit === 'h') return val * 3600000;
+    return fallbackMs;
+}
+const CHECK_MAX_DURATION_MS = Number(__ENV.CHECK_MAX_DURATION_MS || parseDurationMs(TIMEOUT, 60000));
 
 const EXPECTED_STATUSES = (__ENV.EXPECTED_STATUS || '200')
     .split(',')
@@ -279,7 +295,7 @@ export default function () {
 
         const res = http.request(HTTP_METHOD, TARGET_URL, payload, params);
 
-        if (res.status === 400 && res.body && res.body.includes('License verification failed')) {
+        if (LICENSE_RETRY_ENABLED && RETRY_ON_TEXT && res.status === 400 && res.body && res.body.includes(RETRY_ON_TEXT)) {
             sleep(1);
         }
 
@@ -294,9 +310,10 @@ export default function () {
             }
         }
 
+        const durationLabel = `Response time < ${Math.round(CHECK_MAX_DURATION_MS / 1000)}s`;
         const ok = check(res, {
             'Expected HTTP status': () => statusMatched,
-            'Response time < 60s': (r) => r.timings.duration < 60000,
+            [durationLabel]: (r) => r.timings.duration < CHECK_MAX_DURATION_MS,
             'API success': () => isApiSuccess,
         });
 

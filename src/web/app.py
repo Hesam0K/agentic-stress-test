@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import shutil
 import sqlite3
 import threading
@@ -11,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -28,6 +30,10 @@ from src.tools.curl_discovery import parse_curl
 from src.tools.gitlab_client import GitLabClient
 from src.tools.glfm_reporter import build_grafana_panel_summary, validate_glfm
 from src.tools.vm_runner import VMConfig, mask_sensitive_text, run_ssh_command
+from src.web.locks import ExecutionLock, InMemoryExecutionLock
+
+ALLOWED_GRAFANA_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+MAX_GRAFANA_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB per file
 
 
 DEFAULT_DB_PATH = PROJECT_ROOT / "runs" / "checkpoints.db"
@@ -53,6 +59,8 @@ class StartRunRequest(BaseModel):
     phase5_gate_rpm: float = 200.0
     sla_p95_ms: float = 3000.0
     breakpoint_p95_ms: float = 30000.0
+    max_error_rate: float = Field(default=0.01, ge=0.0, le=1.0)
+    max_latency_slope_ratio: float = Field(default=0.25, ge=0.0, le=2.0)
     cool_down_sec: float = 45.0
     max_phase4_attempts: int = 3
     interactive_approval: bool = True
@@ -110,13 +118,13 @@ QA_CONFIG_STEPS: List[Dict[str, Any]] = [
     },
     {
         "id": "sla_rate",
-        "title": "نرخ هدف و آستانه SLA",
-        "question": "نرخ هدف (RPM) و سقف مجاز زمان پاسخگویی (p95 SLA) چقدر است؟",
-        "placeholder": "مثلاً: نرخ هدف 300 RPM، SLA زیر 2 ثانیه و تایم‌اوت درخواست 90 ثانیه",
+        "title": "نرخ هدف و معیارهای پذیرش محصول",
+        "question": "نرخ هدف (RPM)، سقف تاخیر مجاز (p95 SLA) و حداکثر نرخ خطای قابل قبول محصول چقدر است؟",
+        "placeholder": "مثلاً: سرویس محصول جدید با p95 زیر 1 ثانیه، خطای مجاز 0.5 درصد و نرخ هدف 300 RPM",
         "options": [
-            {"label": "استاندارد سازمانی (200 RPM | SLA < 3s)", "value": "نرخ هدف 200 RPM و حد مجاز SLA برابر 3 ثانیه است"},
-            {"label": "سرویس پرترافیک (300 RPM | SLA < 3s)", "value": "نرخ هدف 300 RPM و حد مجاز SLA برابر 3 ثانیه است"},
-            {"label": "سرویس سریع (300 RPM | SLA < 2s)", "value": "نرخ هدف 300 RPM و حد مجاز SLA برابر 2 ثانیه است"},
+            {"label": "پیش‌فرض فراشناسا (200 RPM | SLA < 3s | خطا < 1%)", "value": "نرخ هدف 200 RPM و حد مجاز SLA برابر 3 ثانیه و نرخ خطای مجاز 1 درصد است"},
+            {"label": "سرویس سریع و حساس (300 RPM | p95 < 1s | خطا < 0.5%)", "value": "نرخ هدف 300 RPM، رسپانس تایم p95 زیر 1 ثانیه و نرخ خطای مجاز 0.5 درصد است"},
+            {"label": "سرویس فوق‌حساس (300 RPM | p95 < 0.5s | خطا < 0.1%)", "value": "نرخ هدف 300 RPM، رسپانس تایم p95 زیر 500 میلی‌ثانیه و نرخ خطای مجاز 0.1 درصد است"},
             {"label": "سرویس سنگین ویدئویی (Timeout 90s | Breakpoint 30s)", "value": "تایم اوت 90 ثانیه و نقطه شکست 30 ثانیه است"},
         ],
     },
@@ -163,19 +171,25 @@ class RunManager:
         self,
         db_path: Path = DEFAULT_DB_PATH,
         graph_factory: Any = None,
+        execution_lock: Optional[ExecutionLock] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._db_lock = threading.Lock()
         self._checkpointer = SqliteSaver(self._conn)
         self._app = graph_factory(self._checkpointer) if graph_factory else build_stress_test_graph(checkpointer=self._checkpointer)
-        self._exec_lock = threading.Lock()
+        self._exec_lock: ExecutionLock = execution_lock or InMemoryExecutionLock()
         self._state_lock = threading.Lock()
         self._active_thread_id: Optional[str] = None
         self._active_node: Dict[str, str] = {}
         self._worker_errors: Dict[str, str] = {}
         self._staged_grafana: Dict[str, Dict[str, List[str]]] = {}
         self._pending_initial: Dict[str, Dict[str, Any]] = {}
+        self._summary_cache: Dict[str, Dict[str, Any]] = {}
 
     @property
     def active_thread_id(self) -> Optional[str]:
@@ -183,12 +197,12 @@ class RunManager:
             return self._active_thread_id
 
     def list_thread_ids(self) -> List[str]:
-        cur = self._conn.cursor()
         db_ids: List[str] = []
         try:
-            rows = cur.execute(
-                "SELECT thread_id, MAX(rowid) AS mr FROM checkpoints GROUP BY thread_id ORDER BY mr DESC"
-            ).fetchall()
+            with self._db_lock:
+                rows = self._conn.execute(
+                    "SELECT thread_id, MAX(rowid) AS mr FROM checkpoints GROUP BY thread_id ORDER BY mr DESC"
+                ).fetchall()
             db_ids = [str(r[0]) for r in rows if r and r[0]]
         except sqlite3.OperationalError:
             db_ids = []
@@ -266,6 +280,7 @@ class RunManager:
             sla_p95_ms=float(vals.get("sla_p95_ms", 3000.0)),
             active_workers=vals.get("active_workers"),
             skip_grafana=bool(vals.get("skip_grafana", False)),
+            max_error_rate=float(vals.get("max_error_rate", 0.01)),
         )
         return {
             "thread_id": thread_id,
@@ -278,6 +293,8 @@ class RunManager:
             "target_url": vals.get("target_url", ""),
             "target_rpm": vals.get("target_rpm", 200.0),
             "sla_p95_ms": vals.get("sla_p95_ms", 3000.0),
+            "max_error_rate": float(vals.get("max_error_rate", 0.01)),
+            "max_latency_slope_ratio": float(vals.get("max_latency_slope_ratio", 0.25)),
             "skip_grafana": bool(vals.get("skip_grafana", False)),
             "active_workers": vals.get("active_workers"),
             "infra_notes": vals.get("infra_notes", ""),
@@ -307,24 +324,53 @@ class RunManager:
             "glfm_violations": vals.get("glfm_violations") or [],
         }
 
+    def _build_light_summary_item(self, tid: str) -> Optional[Dict[str, Any]]:
+        """Build lightweight run summary without heavy Grafana report parsing, caching finished runs."""
+        with self._state_lock:
+            is_working = self._active_thread_id == tid
+            active_node = self._active_node.get(tid, "") if is_working else ""
+            cached = None if is_working else self._summary_cache.get(tid)
+            pending = dict(self._pending_initial.get(tid) or {})
+        if cached is not None:
+            return cached
+
+        cfg = {"configurable": {"thread_id": tid}}
+        snap = self._app.get_state(cfg)
+        vals = dict(snap.values or {})
+        if not vals and not snap.next:
+            if is_working or pending:
+                vals = pending
+            else:
+                return None
+
+        next_nodes = list(snap.next or [])
+        has_interrupt = any(
+            getattr(t, "interrupts", None) for t in (snap.tasks or ())
+        )
+        status = str(vals.get("status") or "RUNNING")
+        item = {
+            "thread_id": tid,
+            "service_name": vals.get("service_name", ""),
+            "execution_mode": vals.get("execution_mode", "vm"),
+            "status": status,
+            "current_phase": self._infer_phase_label(vals, next_nodes, active_node=active_node),
+            "active_node": active_node,
+            "has_interrupt": bool(has_interrupt),
+            "is_working": is_working,
+            "history_count": len(vals.get("history") or []),
+        }
+        if not is_working and not has_interrupt and status in {"COMPLETED", "BLOCKED", "FAILED"}:
+            with self._state_lock:
+                self._summary_cache[tid] = item
+        return item
+
     def list_runs_summary(self) -> List[Dict[str, Any]]:
         summaries: List[Dict[str, Any]] = []
         for tid in self.list_thread_ids():
             try:
-                s = self.get_run_snapshot(tid)
-                summaries.append(
-                    {
-                        "thread_id": tid,
-                        "service_name": s["service_name"],
-                        "execution_mode": s["execution_mode"],
-                        "status": s["status"],
-                        "current_phase": s["current_phase"],
-                        "active_node": s["active_node"],
-                        "has_interrupt": bool(s["interrupts"]),
-                        "is_working": s["is_working"],
-                        "history_count": len(s["history"]),
-                    }
-                )
+                item = self._build_light_summary_item(tid)
+                if item is not None:
+                    summaries.append(item)
             except Exception:
                 continue
 
@@ -340,13 +386,14 @@ class RunManager:
         return sorted(summaries, key=_priority)
 
     def _spawn_graph_task(self, thread_id: str, invoke_arg: Any, run_root: Optional[Path] = None) -> None:
-        if not self._exec_lock.acquire(blocking=False):
-            active = self.active_thread_id
+        if not self._exec_lock.acquire(thread_id, timeout_sec=0.0):
+            active = self._exec_lock.current_owner() or self.active_thread_id
             raise RuntimeError(f"Another stress test run ('{active}') is currently active (Single-Test Mutex).")
 
         with self._state_lock:
             self._active_thread_id = thread_id
             self._worker_errors.pop(thread_id, None)
+            self._summary_cache.pop(thread_id, None)
 
         def _worker() -> None:
             try:
@@ -372,17 +419,27 @@ class RunManager:
                                 else:
                                     append_run_log(run_root, "graph_node", f"EXIT node={node_name}")
             except Exception as exc:
+                masked_err = mask_sensitive_text(str(exc))
                 tb = mask_sensitive_text(traceback.format_exc())
                 if run_root is not None:
-                    append_run_log(run_root, "worker_error", f"{exc}\n{tb}")
+                    append_run_log(run_root, "worker_error", f"{masked_err}\n{tb}")
                 with self._state_lock:
-                    self._worker_errors[thread_id] = mask_sensitive_text(str(exc))
+                    self._worker_errors[thread_id] = masked_err
+                # Persist failure into LangGraph checkpoint so server restarts never leave status=RUNNING
+                try:
+                    self._app.update_state(
+                        {"configurable": {"thread_id": thread_id}},
+                        {"status": "FAILED", "error_message": masked_err},
+                    )
+                except Exception:
+                    pass
             finally:
                 with self._state_lock:
                     self._active_thread_id = None
                     self._active_node.pop(thread_id, None)
                     self._pending_initial.pop(thread_id, None)
-                self._exec_lock.release()
+                    self._summary_cache.pop(thread_id, None)
+                self._exec_lock.release(thread_id)
 
         t = threading.Thread(target=_worker, daemon=True, name=f"stress-run-{thread_id}")
         t.start()
@@ -420,9 +477,12 @@ class RunManager:
         snap = self.get_run_snapshot(thread_id)
         if not snap.get("history"):
             raise ValueError("No k6 test runs recorded for this thread yet.")
-        if not self._exec_lock.acquire(blocking=False):
-            raise RuntimeError(f"Another stress test run ('{self.active_thread_id}') is currently active.")
+        if not self._exec_lock.acquire(thread_id, timeout_sec=0.0):
+            active = self._exec_lock.current_owner() or self.active_thread_id
+            raise RuntimeError(f"Another stress test run ('{active}') is currently active.")
         try:
+            with self._state_lock:
+                self._summary_cache.pop(thread_id, None)
             cfg = {"configurable": {"thread_id": thread_id}}
             err_msg = snap.get("error_message") or "آزمون در مراحل اولیه متوقف شد."
             self._app.update_state(
@@ -439,7 +499,7 @@ class RunManager:
             self._app.invoke(None, config=cfg)
             return self.get_run_snapshot(thread_id)
         finally:
-            self._exec_lock.release()
+            self._exec_lock.release(thread_id)
 
     def get_grafana_dir(self, thread_id: str) -> Path:
         snap = self.get_run_snapshot(thread_id)
@@ -461,9 +521,13 @@ class RunManager:
             return dict(self._staged_grafana.pop(thread_id, {}))
 
 
-def create_app(db_path: Path = DEFAULT_DB_PATH, graph_factory: Any = None) -> FastAPI:
+def create_app(
+    db_path: Path = DEFAULT_DB_PATH,
+    graph_factory: Any = None,
+    execution_lock: Optional[ExecutionLock] = None,
+) -> FastAPI:
     """Create the MVP FastAPI application."""
-    manager = RunManager(db_path=db_path, graph_factory=graph_factory)
+    manager = RunManager(db_path=db_path, graph_factory=graph_factory, execution_lock=execution_lock)
     app = FastAPI(title="Agentic Stress Test Control Panel (MVP)", version="0.2.0")
     app.state.manager = manager
 
@@ -604,6 +668,44 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, graph_factory: Any = None) -> Fa
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+    @app.get("/api/runs/{thread_id}/events")
+    async def stream_run_events(thread_id: str) -> StreamingResponse:
+        """Stream Server-Sent Events (SSE) snapshots while a run is active or waiting."""
+        try:
+            manager.get_run_snapshot(thread_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        async def _event_gen():
+            last_sig = ""
+            while True:
+                try:
+                    snap = manager.get_run_snapshot(thread_id)
+                except KeyError:
+                    yield f"event: error\ndata: {json.dumps({'detail': 'Run not found'})}\n\n"
+                    break
+                payload = {
+                    "thread_id": thread_id,
+                    "status": snap.get("status"),
+                    "current_phase": snap.get("current_phase"),
+                    "active_node": snap.get("active_node"),
+                    "is_working": snap.get("is_working"),
+                    "interrupts": snap.get("interrupts"),
+                    "history_count": len(snap.get("history") or []),
+                    "error_message": snap.get("error_message"),
+                }
+                sig = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+                if sig != last_sig:
+                    last_sig = sig
+                    yield f"data: {sig}\n\n"
+                if not snap.get("is_working") and (
+                    snap.get("interrupts") or snap.get("status") in {"COMPLETED", "BLOCKED", "FAILED"}
+                ):
+                    break
+                await asyncio.sleep(1.0)
+
+        return StreamingResponse(_event_gen(), media_type="text/event-stream")
+
     @app.post("/api/runs/{thread_id}/resume", status_code=202)
     def resume_run(thread_id: str, req: ResumeRunRequest) -> Dict[str, Any]:
         try:
@@ -633,8 +735,19 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, graph_factory: Any = None) -> Fa
 
         for up in files:
             safe_name = Path(up.filename or "grafana.png").name
-            dest = gdir / safe_name
+            ext = Path(safe_name).suffix.lower()
+            if ext not in ALLOWED_GRAFANA_EXTENSIONS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported Grafana file extension '{ext}'. Allowed: {sorted(ALLOWED_GRAFANA_EXTENSIONS)}",
+                )
             content = await up.read()
+            if len(content) > MAX_GRAFANA_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"File '{safe_name}' exceeds maximum upload size ({MAX_GRAFANA_UPLOAD_BYTES // (1024 * 1024)} MiB).",
+                )
+            dest = gdir / safe_name
             dest.write_bytes(content)
             saved_paths.append(str(dest))
 

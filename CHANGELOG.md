@@ -4,6 +4,32 @@
 
 ---
 
+## [0.6.0] - 2026-12-15
+
+### افزوده‌شده (`Added`)
+* **مهارت داخلی و موتور تحلیل چندمحصولی تله‌متری سرور (`.agents/skills/server-telemetry-rca/SKILL.md` و `src/graph/grafana_provider.py`):**
+  * تدوین مهارت تخصصی `server-telemetry-rca` با تفکیک شفاف **اصول ثابت سلامت زیرساخت** (`CPU < 80%`، `Swap = 0%`، تشخیص افت ناگهانی `Process Memory >= 15%` و ریستارت ورکر، `Load 1m > CPU Cores` و تقارن توازن بار) از **آستانه‌های قابل تنظیم هر محصول** (`sla_p95_ms`، `max_error_rate`، `breakpoint_p95_ms`، `target_rpm`، `max_latency_slope_ratio`).
+  * پیاده‌سازی کلاس ثابت `ServerHealthInvariants` و تابع قطعی `analyze_telemetry_series(...)` منطبق با قرارداد سری‌زمانی گام `15s` تیم مانیتورینگ (`monitoring/monitoring_develop#1663`).
+  * پیاده‌سازی تحلیل ساختاریافته تصاویر گرافانا (`GrafanaVisionAnalysis` و `GrafanaContainerStat`) با `with_structured_output` و بازگشت خودکار به پاسخ متنی همراه با Retry (`tenacity`).
+* **پروفایل‌ها و تنظیمات چندمحصولی در پنل وب و استخراج هوشمند (`src/web/static/index.html` و `src/web/app.py`):**
+  * افزودن `max_error_rate` (پیش‌فرض فراشناسا `0.01`) و `max_latency_slope_ratio` (پیش‌فرض `0.25`) در `StressTestState`، `StartRunRequest`، گزارش‌ساز `GLFM` و متغیر `ABORT_ERR_RATE` در `templates/k6_parametric_template.js`.
+  * افزودن ۳ پروفایل آماده معیار پذیرش محصول در کشوی اختیاری پنل (پیش‌فرض فراشناسا `3s / 1% / 200 RPM`، سرویس سریع `Core 1s / 0.5% / 300 RPM` و سرویس فوق‌حساس `0.5s / 0.1% / 300 RPM`) به‌همراه استخراج خودکار از زبان طبیعی در `context_parser.py`.
+* **معماری ماژولار، قفل پلاگ‌پذیر و استریم رویداد (`SSE`):**
+  * تفکیک ماژول‌های جدید `src/graph/context_parser.py`، `src/graph/grafana_provider.py`، `src/tools/glfm_validator.py` و `src/web/locks.py` (رابط `ExecutionLock` و `InMemoryExecutionLock` آماده برای جایگزینی با `Redis` در فاز بعدی) با حفظ کامل Re-exportهای قبلی.
+  * افزودن اندپوینت استریم لحظه‌ای وضعیت اجرا (`GET /api/runs/{thread_id}/events` با `StreamingResponse`).
+* **گسترش شبکه تست‌های پایداری و یکپارچه (`tests/test_resilience_and_error_flows.py` و `tests/test_k6_real_integration.py`):**
+  * افزودن ۱۴ تست جدید برای پوشش خطاها و `abortOnFail` در فازهای `5×5`/`10×10`/فاز ۵، استثنای غیرمنتظره گره‌ها، لغو دستی، تزریق شل، اعتبارسنجی آپلود و پایداری SQLite، تحلیل سری‌زمانی `#1663`، و ۱ تست یکپارچه واقعی `k6` (جمعاً **۳۵ تست** موفق).
+
+### بهبودیافته (`Changed`)
+* **مقاوم‌سازی جریان خطا در ماشین حالت `LangGraph` (`src/graph/workflow.py` و `src/graph/vm_subgraph.py`):**
+  * پوشش تمامی گره‌ها با محافظ `_guarded_node` (با حفظ عبور `GraphInterrupt` و کلاس `UserCancelledError`)، بررسی خطا و `abortOnFail` در گره‌های `phase3_confirm_5_5`، `phase3_confirm_10_10` و `phase5_natural` با هدایت مستقیم به `phase6_grafana`، و بررسی وجود واقعی فایل‌های `file_specs` روی دیسک در `_has_valid_local_media`.
+* **امنیت، همزمانی و تاب‌آوری ابزارها (`src/tools/vm_runner.py`، `src/tools/gitlab_client.py` و `src/web/app.py`):**
+  * افزودن `sanitize_identifier` و `format_remote_dir_for_shell` برای جلوگیری از تزریق شل در مسیرهای ریموت، بافرینگ `4096` بایتی در `_stream_command_output` به‌جای خواندن تک‌بایتی، و Retry محدود در SSH/SCP.
+  * افزودن `HTTPAdapter` + `Retry` در `GitLabClient` برای درخواست‌های امن، استثنای ساخت‌یافته `GitLabAPIError`، فعال‌سازی `SQLite WAL` + `_db_lock`، ذخیره وضعیت `FAILED` در چک‌پوینت هنگام کرش ترد، کش لیست اجراها (`_summary_cache`) و محدودسازی پسوند و حجم (`15 MiB`) در آپلود گرافانا.
+  * پارامتریک‌سازی چک مدت‌زمان پاسخ متناسب با `TIMEOUT` و قابلیت کنترل مکث لایسنس در `templates/k6_parametric_template.js`.
+
+---
+
 ## [0.5.0] - 2026-12-14
 
 ### افزوده‌شده (`Added`)
