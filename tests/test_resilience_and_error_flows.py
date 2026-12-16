@@ -22,7 +22,13 @@ from src.graph.grafana_provider import (
 from src.graph.vm_subgraph import _has_valid_local_media
 from src.graph.workflow import build_stress_test_graph
 from src.tools.gitlab_client import GitLabAPIError, GitLabClient
-from src.tools.k6_analyzer import parse_summary_json
+from src.tools.glfm_reporter import (
+    TestRunReportItem as RunReportItem,
+    build_grafana_panel_summary,
+    build_master_suite_report,
+)
+from src.tools.glfm_validator import GLFMValidator, validate_glfm
+from src.tools.k6_analyzer import K6SummaryMetrics, parse_summary_json
 from src.tools.vm_runner import K6RunResult, VMConnectivityResult, format_remote_dir_for_shell, sanitize_identifier
 from src.web.app import MAX_GRAFANA_UPLOAD_BYTES, create_app
 from src.web.locks import InMemoryExecutionLock
@@ -516,3 +522,242 @@ def test_web_config_interpret_and_farashenasa_defaults_for_new_product(tmp_path:
     assert snap["max_error_rate"] == 0.01
     assert snap["target_rpm"] == 200.0
     assert snap["max_latency_slope_ratio"] == 0.25
+
+
+def test_glfm_validator_inserts_hr_after_top_details_before_callout():
+    md = "\n".join([
+        "# گزارش تست",
+        "",
+        "مقدمه فارسی.",
+        "",
+        "---",
+        "",
+        "## 🎯 نتیجه‌گیری نهایی",
+        "",
+        "* **جمع‌بندی:** وضعیت تست.",
+        "",
+        "---",
+        "",
+        '<details dir="rtl" align="right" style="text-align: right;">',
+        '<summary dir="rtl" align="right" style="text-align: right;">دستور نمونه</summary>',
+        '<div dir="rtl" align="right" style="text-align: right;">',
+        "",
+        "نمونه",
+        "",
+        "</div>",
+        "</details>",
+        "",
+        "---",
+        "",
+        "### مشخصات آزمون",
+        "",
+        "---",
+        "",
+        '<details dir="rtl" align="right" style="text-align: right;">',
+        '<summary dir="rtl" align="right" style="text-align: right;">جدول کانتینرها</summary>',
+        '<div dir="rtl" align="right" style="text-align: right;">',
+        "",
+        "متن تست",
+        "",
+        "</div>",
+        "</details>",
+        "",
+        "> [!WARNING]",
+        ">",
+        "",
+        "> **هشدار:** {-متن هشدار-}",
+        "",
+        "---",
+        "",
+        "> یادداشت ایجنت: همکاران مربوطه تگ شوند",
+    ])
+    sanitized = GLFMValidator.sanitize(md)
+    violations = validate_glfm(sanitized)
+    assert not violations, f"Unexpected GLFM violations: {violations}"
+    assert "</details>\n\n---\n\n> [!WARNING]" in sanitized
+
+
+def test_grafana_summary_pre_phase6_and_cpu_saturation_vs_negated_ram():
+    pre = build_grafana_panel_summary(
+        "",
+        status="RUNNING",
+        current_phase="phase3_smoke_3_5",
+        has_grafana_interrupt=False,
+        has_grafana_images=False,
+    )
+    assert "دریافت و ثبت شد" not in pre["summary"]
+    assert "فاز ۶" in pre["summary"]
+
+    notes = (
+        "تحلیل منابع سرور:\n"
+        "* **مصرف کانتینر svc-7:** CPU از 2.0% تا 99.4% (میانگین 42.0%، صف پردازش تا 18.2)، Cgroup Mem تا 61.0%، Process Mem تا 65.0% بدون افت ناگهانی و بدون نشتی رم.\n"
+        "* **مصرف کانتینر svc-8:** CPU تا 96.2% (میانگین 84.5%)، Cgroup Mem تا 55.0% و Process Mem پایدار 60.0%.\n"
+    )
+    parsed = build_grafana_panel_summary(notes, status="COMPLETED", has_grafana_images=True)
+    assert "دریافت و ثبت شد" not in parsed["summary"]
+    assert len(parsed["containers"]) == 2
+    assert all("{-" in c["status"] and "CPU" in c["status"] for c in parsed["containers"])
+    assert all("{+" not in c["status"] for c in parsed["containers"])
+    rems_joined = "\n".join(parsed["remediations"])
+    assert "CPU" in rems_joined
+    assert "حافظه (RAM)" not in rems_joined
+
+
+def test_master_report_sanitizes_title_pipes_and_embeds_local_grafana_links():
+    m = K6SummaryMetrics(
+        total_requests=30,
+        failed_requests=0,
+        error_rate=0.0,
+        rps=0.5,
+        rpm=30.0,
+        avg_ms=1500.0,
+        med_ms=1450.0,
+        min_ms=1200.0,
+        max_ms=2100.0,
+        p90_ms=1800.0,
+        p95_ms=1900.0,
+    )
+    notes = (
+        "* **توازن بار:** توازن برقرار است.\n"
+        "* **مصرف کانتینر svc-1:** CPU تا 95.0% (میانگین 82.0%)، Cgroup Mem 50.0%، Process Mem 55.0% بدون افت ناگهانی.\n"
+    )
+    md = build_master_suite_report(
+        service_name="LipReading",
+        architecture_flavor="Cando Unencrypted",
+        target_url="http://lip.example.com/lipReading",
+        curl_masked="curl http://lip.example.com/lipReading",
+        target_rpm=200.0,
+        execution_timestamp="2026-12-16 10:00:00",
+        script_name="k6_parametric_template.js",
+        summary_run=m,
+        test_runs=[
+            RunReportItem(
+                phase="phase3_smoke_3_5",
+                test_id="p3_smoke_3vus_5m",
+                title="اسموک پایه (`3 VUs × 5m` | `constant-vus`)",
+                started_at="2026-12-16 10:00:00",
+                ended_at="2026-12-16 10:05:00",
+                metrics=m,
+                console_tail="k6 summary output",
+            )
+        ],
+        grafana_notes=notes,
+        grafana_image_links=[("g1", "grafana/cpu.png")],
+    )
+    assert "grafana/cpu.png" in md
+    assert "`3 VUs" not in md
+    assert validate_glfm(md) == []
+
+
+def test_publish_gitlab_auto_uploads_local_grafana_images(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("src.graph.workflow.PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr("src.web.app.PROJECT_ROOT", tmp_path)
+    monkeypatch.setenv("GITLAB_TOKEN", "dummy-token")
+    monkeypatch.setenv("GITLAB_BASE_URL", "https://gitlab.example.com")
+
+    img_dir = tmp_path / "runs" / "issue_504" / "upload_run_1" / "grafana"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    img_file = img_dir / "panel_cpu.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+
+    uploaded_notes: list[str] = []
+
+    class FakeGitLab:
+        def __init__(self, *a, **kw):
+            pass
+
+        def upload_file(self, project_path, file_path):
+            assert Path(file_path).name == "panel_cpu.png"
+            return {"markdown": f"![panel_cpu](/uploads/hash123/{Path(file_path).name})"}
+
+        def render_markdown(self, project_path, text):
+            return {"html": "<div>rendered</div>"}
+
+        def post_issue_note(self, project_path, issue_iid, body):
+            uploaded_notes.append(body)
+            return {"id": 998877}
+
+    monkeypatch.setattr("src.web.app.GitLabClient", FakeGitLab)
+
+    def _blocked_factory(checkpointer):
+        return build_stress_test_graph(
+            checkpointer=checkpointer,
+            probe_fn=lambda u, h, p, r: VMConnectivityResult(status="BLOCKED", reason="mock"),
+        )
+
+    app = create_app(db_path=tmp_path / "gl_up.db", graph_factory=_blocked_factory)
+    client = TestClient(app)
+
+    r = client.post(
+        "/api/runs",
+        json={
+            "thread_id": "upload_run_1",
+            "service_name": "LipReading",
+            "curl_command": "curl --location 'http://lip.example.com/lipReading'",
+            "execution_mode": "local",
+            "project_id": "ai/perf",
+            "issue_iid": 504,
+            "data_dir": str(img_dir),
+        },
+    )
+    assert r.status_code == 202
+    for _ in range(30):
+        snap = client.get("/api/runs/upload_run_1").json()
+        if not snap["is_working"]:
+            break
+        time.sleep(0.03)
+
+    # Seed state with final_report_md containing local grafana/panel_cpu.png reference
+    cfg = {"configurable": {"thread_id": "upload_run_1"}}
+    m = K6SummaryMetrics(
+        total_requests=1,
+        failed_requests=0,
+        error_rate=0.0,
+        rps=0.2,
+        rpm=12.0,
+        avg_ms=500.0,
+        med_ms=500.0,
+        min_ms=500.0,
+        max_ms=500.0,
+        p90_ms=500.0,
+        p95_ms=500.0,
+    )
+    report_with_local_img = build_master_suite_report(
+        service_name="LipReading",
+        architecture_flavor="Cando Unencrypted",
+        target_url="http://lip.example.com/lipReading",
+        curl_masked="curl http://lip.example.com/lipReading",
+        target_rpm=200.0,
+        execution_timestamp="2026-12-16 10:00:00",
+        script_name="k6_parametric_template.js",
+        summary_run=m,
+        test_runs=[
+            RunReportItem(
+                phase="phase1_sanity_1x1",
+                test_id="p1_sanity_1x1",
+                title="تست سلامت",
+                started_at="2026-12-16 10:00:00",
+                ended_at="2026-12-16 10:00:05",
+                metrics=m,
+                console_tail="ok",
+            )
+        ],
+        grafana_image_links=[("panel_cpu", "grafana/panel_cpu.png")],
+    )
+    app.state.manager._app.update_state(
+        cfg,
+        {
+            "grafana_image_paths": [str(img_file)],
+            "final_report_md": report_with_local_img,
+            "glfm_violations": [],
+        },
+    )
+
+    pub = client.post(
+        "/api/runs/upload_run_1/publish_gitlab",
+        json={"confirm_publish": True, "project_id": "ai/perf", "issue_iid": 504},
+    )
+    assert pub.status_code == 200, pub.text
+    assert pub.json()["note_id"] == 998877
+    assert uploaded_notes and "/uploads/hash123/panel_cpu.png" in uploaded_notes[0]
+    assert "grafana/panel_cpu.png" not in uploaded_notes[0]

@@ -26,6 +26,11 @@ def _fmt_sec(ms: float) -> str:
     return f"{ms / 1000.0:.2f}s" if ms >= 1000.0 else f"{ms:.2f}ms"
 
 
+def _clean_stage_title(title: str) -> str:
+    """Strip markdown pipes and backticks so stage names never break GLFM tables or BiDi order."""
+    return str(title or "").replace("|", "—").replace("`", "").strip()
+
+
 @dataclass
 class TestRunReportItem:
     """Structured per-test payload rendered individually inside the final GLFM report."""
@@ -242,14 +247,30 @@ def _parse_single_container_stats(name: str, chunk: str) -> Tuple[str, str, str,
     pm_cell = f"`{pm_max}`" if pm_max != "—" else "—"
 
     low_chunk = chunk.lower()
+    cpu_avg_num = float(cpu_avg.rstrip("%")) if cpu_avg != "—" else 0.0
+    cpu_max_num = float(cpu_max.rstrip("%")) if cpu_max != "—" else 0.0
+    cg_num = float(cg_max.rstrip("%")) if cg_max != "—" else 0.0
     pm_num = float(pm_max.rstrip("%")) if pm_max != "—" else 0.0
+
+    negated_drop = any(p in low_chunk for p in ("بدون افت ناگهانی", "عدم افت ناگهانی", "بدون کرش"))
+    has_saturation = (
+        pm_num >= 90.0
+        or cg_num >= 90.0
+        or cpu_avg_num >= 80.0
+        or cpu_max_num >= 90.0
+        or any(k in low_chunk for k in ("اشباع", "سقوط", "هشدار", "oom", "بیکار", "جهش", "صف پردازش", "فشار"))
+        or ("افت" in low_chunk and not negated_drop)
+    )
+
     m_status = re.search(r"وضعیت:\s*(.+)$", chunk)
     if m_status:
         raw_ev = m_status.group(1).strip().replace("`", "").replace("**", "")
-        ev_cell = f"{{-{raw_ev}-}}" if (pm_num >= 90.0 or any(k in low_chunk for k in ("اشباع", "افت", "سقوط", "هشدار", "oom", "بیکار"))) else f"{{+{raw_ev}+}}"
-    elif pm_num >= 90.0 or any(k in low_chunk for k in ("اشباع", "افت", "سقوط", "هشدار", "oom")):
-        ev_note = "اشباع رم و افت ناگهانی" if ("افت" in low_chunk or "سقوط" in low_chunk) else "اشباع یا هشدار حافظه"
+        ev_cell = f"{{-{raw_ev}-}}" if has_saturation else f"{{+{raw_ev}+}}"
+    elif pm_num >= 90.0 or cg_num >= 90.0:
+        ev_note = "اشباع رم و افت ناگهانی" if ("افت" in low_chunk and not negated_drop) or "سقوط" in low_chunk else "اشباع یا هشدار حافظه"
         ev_cell = f"{{-{ev_note}-}}"
+    elif cpu_avg_num >= 80.0 or cpu_max_num >= 90.0:
+        ev_cell = "{-اشباع مقطعی یا پایدار CPU-}"
     elif "بیکار" in low_chunk:
         ev_cell = "{-کانتینر بیکار بدون دریافت ترافیک-}"
     else:
@@ -301,7 +322,7 @@ def _parse_grafana_resources(grafana_notes: str, grafana_resource_brief: str) ->
 
     summary_text = (grafana_resource_brief or "").strip()
     if not summary_text:
-        summary_text = " ".join(prose_lines[:2]).strip() or (grafana_notes or "داده‌های گرافانا دریافت و ثبت شد.").strip()
+        summary_text = " ".join(prose_lines[:2]).strip() or (grafana_notes or "").strip()
     return summary_text, rows
 
 
@@ -344,10 +365,23 @@ def _derive_evidence_based_remediations(
     """Generate concrete, non-contradictory recommendations grounded strictly in observed metrics & Grafana notes."""
     recs: List[str] = []
     notes_low = (grafana_notes or "").lower()
+    # Strip negated memory phrases so "هیچ‌گونه افت ناگهانی حافظه رخ نداده" never triggers memory remediation
+    notes_pos = re.sub(
+        r"(?:هیچ[‌\s]?گونه|بدون|عدم)\s+(?:افت ناگهانی|اشباع|کرش)[^.،\n]*(?:رخ نداده|نداشت|نبود|نیست)?",
+        "",
+        notes_low,
+    )
 
-    lb_balanced = any(k in notes_low for k in ("متوازن شده", "توازن بار", "رفع مشکل لودبالانسر", "به‌طور فعال ترافیک", "هر ۸ کانتینر"))
+    lb_balanced = any(k in notes_low for k in ("متوازن شده", "توازن بار", "متوازن بین", "رفع مشکل لودبالانسر", "به‌طور فعال ترافیک", "هر ۸ کانتینر"))
     lb_broken = (not lb_balanced) and any(k in notes_low for k in ("عدم تقارن", "عدم توازن", "عملاً بیکار", "کاملاً بیکار", "فقط روی", "فقط به ۲ کانتینر"))
-    mem_saturated = any(k in notes_low for k in ("اشباع", "96.", "98.", "99.", "100.", "102.", "108.", "oom", "ریستارت", "سقوط ناگهانی"))
+    mem_saturated = any(
+        k in notes_pos
+        for k in ("اشباع حافظه", "اشباع رم", "کمبود رم", "96.", "98.", "99.", "100.", "102.", "108.", "oom", "ریستارت ورکر", "سقوط ناگهانی")
+    )
+    cpu_saturated = any(
+        k in notes_pos
+        for k in ("اشباع cpu", "اشباع شدید cpu", "گلوگاه پردازشی", "صف پردازش", "load average", "جهش‌های مکرر cpu")
+    )
 
     if lb_broken:
         recs.append(
@@ -365,12 +399,22 @@ def _derive_evidence_based_remediations(
                 "**افزایش حافظه یا بهینه‌سازی مصرف رم ورکرها:** نمودارها اشباع حافظه فرآیند هم‌زمان با افت ناگهانی رم را نشان می‌دهند؛ سقف حافظه کانتینر افزایش داده شود یا همزمانی پردازش داخل هر ورکر محدودتر گردد."
             )
 
+    if cpu_saturated:
+        recs.append(
+            "**رفع گلوگاه پردازشی (`CPU Saturation` و صف `Load Average`):** داده‌های گرافانا اشباع شدید CPU و تشکیل صف پردازش روی هسته‌ها را نشان می‌دهند؛ افزایش تعداد هسته‌های CPU یا مقیاس‌دهی افقی (افزایش تعداد کانتینرها) و بهینه‌سازی همزمانی استنتاج توصیه می‌شود."
+        )
+
     eff_p95 = summary_run.expected_p95_ms if (summary_run.error_rate > 0 and summary_run.expected_p95_ms > 0) else summary_run.p95_ms
     eff_avg = summary_run.expected_avg_ms if (summary_run.error_rate > 0 and summary_run.expected_avg_ms > 0) else summary_run.avg_ms
     if eff_p95 > sla_p95_ms:
-        recs.append(
-            f"**بررسی زمان پاسخ تک‌درخواست (`SLA < {sla_p95_ms/1000.0:g}s`):** در درخواست‌های موفق میانگین `{_fmt_sec(eff_avg)}` و `p(95) = {_fmt_sec(eff_p95)}` ثبت شده است که پس از پایدارسازی حافظه و خطاهای `5xx` باید در آزمون بدون خطا بررسی گردد."
-        )
+        if summary_run.error_rate >= max_error_rate or mem_saturated:
+            recs.append(
+                f"**بررسی زمان پاسخ تک‌درخواست (`SLA < {sla_p95_ms/1000.0:g}s`):** در درخواست‌های موفق میانگین `{_fmt_sec(eff_avg)}` و `p(95) = {_fmt_sec(eff_p95)}` ثبت شده است که پس از پایدارسازی حافظه و خطاهای `5xx` باید در آزمون بدون خطا بررسی گردد."
+            )
+        else:
+            recs.append(
+                f"**بهینه‌سازی تاخیر پردازش (`SLA < {sla_p95_ms/1000.0:g}s`):** با وجود خطای صفر، میانگین `{_fmt_sec(eff_avg)}` و `p(95) = {_fmt_sec(eff_p95)}` بالاتر از سقف مجاز بوده است؛ کاهش زمان پردازش مدل یا افزایش ظرفیت پردازشی لازم است."
+            )
 
     if not recs:
         if summary_run.error_rate >= max_error_rate or error_message:
@@ -393,13 +437,27 @@ def build_grafana_panel_summary(
     active_workers: Optional[int] = None,
     skip_grafana: bool = False,
     max_error_rate: float = 0.01,
+    status: str = "RUNNING",
+    current_phase: str = "",
+    has_grafana_interrupt: bool = False,
+    has_grafana_images: bool = False,
 ) -> Dict[str, Any]:
     """Return structured summary, container rows, and grounded remediations for the Web Panel UI."""
     if skip_grafana:
         summary_text = "پایش گرافانا در این آزمون غیرفعال بوده و تحلیل صرفاً بر پایه سنجه‌های کلاینت k6 انجام شده است."
         rows: List[Tuple[str, str, str, str, str]] = []
+    elif not (grafana_notes or "").strip() and not (grafana_resource_brief or "").strip() and not has_grafana_images:
+        rows = []
+        if has_grafana_interrupt or "phase6" in (current_phase or ""):
+            summary_text = "آزمون به فاز ۶ (پایش گرافانا) رسیده و در انتظار دریافت تصاویر یا مشاهدات گرافانا از شماست."
+        elif status in {"BLOCKED", "FAILED"}:
+            summary_text = "آزمون پیش از دریافت داده‌های گرافانا در مراحل پیش‌نیاز یا بار متوقف شد."
+        else:
+            summary_text = "آزمون هنوز به فاز ۶ (پایش گرافانا) نرسیده است؛ تحلیل منابع سرور پس از تکمیل آزمون‌های بار و دریافت نمودارها انجام می‌شود."
     else:
         summary_text, rows = _parse_grafana_resources(grafana_notes, grafana_resource_brief)
+        if not summary_text and has_grafana_images:
+            summary_text = "تصاویر گرافانا بارگذاری شده‌اند و آماده تحلیل منابع هستند."
 
     m_dict = summary_metrics_dict or {}
     m_obj = K6SummaryMetrics(
@@ -587,7 +645,7 @@ def _render_precheck_line(precheck_runs: Optional[List[TestRunReportItem]]) -> s
             continue
         tm = f" (`{pr.started_at}`)" if pr.started_at else ""
         parts.append(
-            f"{pr.title}{tm}: `{pr.metrics.total_requests}` درخواست، خطای `{pr.metrics.error_rate*100:.2f}%`، میانگین `{_fmt_sec(pr.metrics.avg_ms)}`"
+            f"{_clean_stage_title(pr.title)}{tm}: `{pr.metrics.total_requests}` درخواست، خطای `{pr.metrics.error_rate*100:.2f}%`، میانگین `{_fmt_sec(pr.metrics.avg_ms)}`"
         )
     return ("* **تست‌های پیش‌نیاز سلامت:** " + " | ".join(parts) + "\n") if parts else ""
 
@@ -775,19 +833,20 @@ def build_master_suite_report(
         if item.stepped and item.stepped.max_observed_rpm > 0:
             rate_col = f"اوج `{item.stepped.max_observed_rpm:.1f} RPM` (`{item.stepped.max_observed_rpm/60.0:.2f}/s`)"
 
+        safe_title = _clean_stage_title(item.title)
         narrative_lines.append(
-            f"{idx}. **{item.title}:** مجموعاً `{m.total_requests}` درخواست با نرخ خطای `{item_err_pct:.2f}%`، "
+            f"{idx}. **{safe_title}:** مجموعاً `{m.total_requests}` درخواست با نرخ خطای `{item_err_pct:.2f}%`، "
             f"توان `{m.rpm:.2f} RPM` (`{m.rps:.2f} req/s`) و صدک ۹۵ برابر `{_fmt_sec(m.p95_ms)}` ثبت شد."
         )
         summary_rows.append(
-            f"| **{item.title}** | {time_win} | `{m.total_requests}` | `{item_err_pct:.2f}%` | "
+            f"| **{safe_title}** | {time_win} | `{m.total_requests}` | `{item_err_pct:.2f}%` | "
             f"{rate_col} | `{_fmt_sec(m.avg_ms)}` | `{_fmt_sec(m.p95_ms)}` | `{_fmt_sec(m.max_ms)}` | {sla_badge} |"
         )
 
         console_body = (item.console_tail or "").strip() or _render_console_fallback(m)
         extra_bullet = f"\n* **نکته تکمیلی آزمون:** {item.extra_note}" if item.extra_note else ""
         flat_detail_blocks.append(f"""<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title} و خروجی کامل کنسول</summary>
+<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {safe_title} و خروجی کامل کنسول</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
 
@@ -841,7 +900,7 @@ def build_master_suite_report(
     sla_callout = ""
     if not ctx["passed_sla"]:
         sla_callout = (
-            f"\n\n> [!WARNING]\n>\n\n> **هشدار عبور از مرز تاخیر استاندارد:** "
+            f"\n\n---\n\n> [!WARNING]\n>\n\n> **هشدار عبور از مرز تاخیر استاندارد:** "
             f"{{-در فشار اعمال‌شده صدک ۹۵ زمان پاسخگویی به {ctx['p95_str']} رسید و بالاتر از سقف مجاز {sla_p95_ms/1000.0:g} ثانیه ثبت شد-}}\n"
         )
 
@@ -945,7 +1004,7 @@ def build_aborted_blocked_report(
         if (main_item and main_item.started_at and main_item.ended_at)
         else (f"`{main_item.started_at}`" if (main_item and main_item.started_at) else f"`{execution_timestamp}`")
     )
-    scenario_title = main_item.title if main_item else "آزمون متوقف‌شده"
+    scenario_title = _clean_stage_title(main_item.title) if main_item else "آزمون متوقف‌شده"
 
     precheck_bullet = _render_precheck_line(precheck_runs) if (test_runs and precheck_runs) else ""
 
@@ -957,7 +1016,7 @@ def build_aborted_blocked_report(
             console_body = (item.console_tail or "").strip() or raw_console_tail.strip() or _render_console_fallback(m)
             tl_block = _render_failure_timeline_table(item.failure_timeline)
             flat_k6_sections.append(f"""<details dir="rtl" align="right" style="text-align: right;">
-<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {item.title}، سنجه‌های k6 و کنسول</summary>
+<summary dir="rtl" align="right" style="text-align: right;">آزمون {idx} — {_clean_stage_title(item.title)}، سنجه‌های k6 و کنسول</summary>
 
 <div dir="rtl" align="right" style="text-align: right;">
 

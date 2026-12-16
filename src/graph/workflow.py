@@ -541,7 +541,7 @@ def build_stress_test_graph(
                 _history_entry(
                     "phase3_smoke_3_5",
                     res,
-                    "اسموک پایه (`3 VUs × 5m` | `constant-vus`)",
+                    "اسموک پایه — 3 VUs × 5m (constant-vus)",
                     t_start,
                     t_end,
                     {"smoke_path": path},
@@ -589,7 +589,7 @@ def build_stress_test_graph(
                 _history_entry(
                     "phase3_ramping_vus",
                     res,
-                    "تست پله‌ای افزایشی کاربران (`ramping-vus`)",
+                    "تست پله‌ای افزایشی کاربران (ramping-vus)",
                     t_start,
                     t_end,
                     {"candidate_rpm": cand_rpm},
@@ -618,7 +618,7 @@ def build_stress_test_graph(
         passed = bool(m and m.total_requests > 0 and err_r < max_err and m.p95_ms <= sla and not res.aborted_early)
         updates: Dict[str, Any] = {
             "confirm_5_5_passed": passed,
-            "history": [_history_entry("phase3_confirm_5_5", res, "تایید همزمانی متوسط (`5 VUs × 5m`)", t_start, t_end)],
+            "history": [_history_entry("phase3_confirm_5_5", res, "تایید همزمانی متوسط (5 VUs × 5m)", t_start, t_end)],
         }
         if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
             detail = _extract_failure_detail(res)
@@ -637,7 +637,7 @@ def build_stress_test_graph(
         max_err = float(state.get("max_error_rate", 0.01))
         err_r = m.error_rate if m else 1.0
         updates: Dict[str, Any] = {
-            "history": [_history_entry("phase3_confirm_10_10", res, "تایید همزمانی بالا (`10 VUs × 10m`)", t_start, t_end)]
+            "history": [_history_entry("phase3_confirm_10_10", res, "تایید همزمانی بالا (10 VUs × 10m)", t_start, t_end)]
         }
         if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
             detail = _extract_failure_detail(res)
@@ -701,7 +701,7 @@ def build_stress_test_graph(
                 _history_entry(
                     f"phase4_sustained_a{attempt}",
                     res,
-                    f"تست پایداری نرخ ثابت (`{rate_rpm} RPM × 10m`)",
+                    f"تست پایداری نرخ ثابت ({rate_rpm} RPM × 10m)",
                     t_start,
                     t_end,
                     {"slope": slope_info, "passed": passed},
@@ -738,7 +738,7 @@ def build_stress_test_graph(
         updates: Dict[str, Any] = {
             "phase5_executed": True,
             "history": [
-                _history_entry("phase5_ramping_arrival_rate", res, "شبیه‌سازی ترافیک طبیعی (`ramping-arrival-rate`)", t_start, t_end)
+                _history_entry("phase5_ramping_arrival_rate", res, "شبیه‌سازی ترافیک طبیعی (ramping-arrival-rate)", t_start, t_end)
             ],
         }
         if not m or m.total_requests == 0 or err_r >= max_err or res.aborted_early:
@@ -880,7 +880,7 @@ def build_stress_test_graph(
                 notes = f"تحلیل خودکار تصویر ناموفق بود ({exc})؛ نیازمند بررسی دستی."
                 _log(state, "phase6_grafana", f"Vision analysis FAILED: {exc}")
 
-        clean_notes = notes or "داده‌های گرافانا دریافت و ثبت شد."
+        clean_notes = notes or ("تصاویر گرافانا دریافت و ثبت شدند." if img_paths else "پایش گرافانا در انتظار دریافت داده است.")
         if upload_warning:
             _log(state, "phase6_grafana", upload_warning)
         brief_default = next((ln.strip() for ln in clean_notes.splitlines() if ln.strip()), clean_notes)
@@ -945,6 +945,12 @@ def build_stress_test_graph(
 
         links_by_test = state.get("grafana_image_links_by_test") or {}
         flat_links = [tuple(pair) for pair in (state.get("grafana_image_links") or []) if len(pair) == 2]
+        if not flat_links and (state.get("grafana_image_paths") or []):
+            flat_links = [
+                (f"نمودار گرافانا ({idx_img})", f"grafana/{Path(p_str).name}")
+                for idx_img, p_str in enumerate(state.get("grafana_image_paths") or [], start=1)
+                if Path(p_str).exists()
+            ]
 
         precheck_phases = {"phase1_sanity_1x1", "phase2_light_5x5"}
         precheck_runs: List[TestRunReportItem] = []

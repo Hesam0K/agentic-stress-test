@@ -28,7 +28,7 @@ from src.graph.workflow import (
 from src.llm import load_llm_config
 from src.tools.curl_discovery import parse_curl
 from src.tools.gitlab_client import GitLabClient
-from src.tools.glfm_reporter import build_grafana_panel_summary, validate_glfm
+from src.tools.glfm_reporter import build_grafana_panel_summary, sanitize_glfm, validate_glfm
 from src.tools.vm_runner import VMConfig, mask_sensitive_text, run_ssh_command
 from src.web.locks import ExecutionLock, InMemoryExecutionLock
 
@@ -272,6 +272,11 @@ class RunManager:
         error_msg = str(vals.get("error_message") or worker_err or "")
         history_list = vals.get("history") or []
         last_metrics = (history_list[-1].get("metrics") or {}) if history_list else {}
+        current_phase = self._infer_phase_label(vals, next_nodes, active_node=active_node)
+        has_graf_intr = any(
+            isinstance(intr, dict) and intr.get("phase") == "phase6_grafana_validation"
+            for intr in interrupts
+        )
         graf_panel = build_grafana_panel_summary(
             grafana_notes=vals.get("grafana_notes", ""),
             grafana_resource_brief=vals.get("grafana_resource_brief", ""),
@@ -281,7 +286,14 @@ class RunManager:
             active_workers=vals.get("active_workers"),
             skip_grafana=bool(vals.get("skip_grafana", False)),
             max_error_rate=float(vals.get("max_error_rate", 0.01)),
+            status=str(vals.get("status", "RUNNING")),
+            current_phase=current_phase,
+            has_grafana_interrupt=has_graf_intr,
+            has_grafana_images=bool(vals.get("grafana_image_paths") or []),
         )
+        raw_final_md = str(vals.get("final_report_md") or "")
+        final_md = sanitize_glfm(raw_final_md) if raw_final_md.strip() else ""
+        glfm_violations = validate_glfm(final_md) if final_md else (vals.get("glfm_violations") or [])
         return {
             "thread_id": thread_id,
             "run_id": vals.get("run_id", thread_id),
@@ -301,7 +313,7 @@ class RunManager:
             "status": vals.get("status", "RUNNING"),
             "vm_status": vals.get("vm_status", ""),
             "vm_reason": vals.get("vm_reason", ""),
-            "current_phase": self._infer_phase_label(vals, next_nodes, active_node=active_node),
+            "current_phase": current_phase,
             "active_node": active_node,
             "next_nodes": next_nodes,
             "interrupts": interrupts,
@@ -319,9 +331,9 @@ class RunManager:
             "grafana_image_paths": vals.get("grafana_image_paths") or [],
             "grafana_images_by_test": vals.get("grafana_images_by_test") or {},
             "grafana_image_links_by_test": vals.get("grafana_image_links_by_test") or {},
-            "final_report_md": vals.get("final_report_md", ""),
+            "final_report_md": final_md,
             "preview_path": vals.get("preview_path", ""),
-            "glfm_violations": vals.get("glfm_violations") or [],
+            "glfm_violations": glfm_violations,
         }
 
     def _build_light_summary_item(self, tid: str) -> Optional[Dict[str, Any]]:
@@ -822,11 +834,34 @@ def create_app(
         if not body:
             raise HTTPException(status_code=400, detail="Final report body is empty.")
 
+        client = GitLabClient()
+        # Upload any local relative grafana/<filename> image links before posting to GitLab
+        gdir = manager.get_grafana_dir(thread_id)
+        known_local = {
+            Path(str(p)).name: Path(str(p)).resolve()
+            for p in (snap.get("grafana_image_paths") or [])
+            if str(p).strip()
+        }
+        local_refs = sorted(set(__import__("re").findall(r"\(grafana/([^)\s]+)\)", body)))
+        for fname in local_refs:
+            safe_name = Path(fname).name
+            candidate = (gdir / safe_name).resolve()
+            fpath = candidate if candidate.is_file() else known_local.get(safe_name)
+            if fpath and fpath.is_file():
+                up = client.upload_file(project_id, fpath)
+                uploaded_url = str(up.get("url") or "").strip()
+                if not uploaded_url and up.get("markdown"):
+                    m_url = __import__("re").search(r"\(([^)]+)\)", str(up["markdown"]))
+                    if m_url:
+                        uploaded_url = m_url.group(1).strip()
+                if uploaded_url:
+                    body = body.replace(f"(grafana/{fname})", f"({uploaded_url})")
+
+        body = sanitize_glfm(body)
         violations = validate_glfm(body)
         if violations:
             raise HTTPException(status_code=422, detail=f"GLFM validation failed: {violations}")
 
-        client = GitLabClient()
         note = client.post_issue_note(project_id, issue_iid, body)
         return {"published": True, "note_id": note.get("id")}
 

@@ -161,6 +161,33 @@ def _upgrade_details_and_code_blocks(text: str) -> str:
     return "\n".join(out)
 
 
+def _ensure_hr_after_top_details(text: str) -> str:
+    """Guarantee every top-level </details> outside fences is followed by '---'."""
+    lines = text.splitlines()
+    out: List[str] = []
+    in_fence = False
+    depth = 0
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        low = stripped.lower()
+        out.append(ln)
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if low.startswith("<details"):
+            depth += 1
+        elif low.startswith("</details>"):
+            depth = max(0, depth - 1)
+            if depth == 0:
+                next_nonblank = next((lines[k].strip() for k in range(idx + 1, len(lines)) if lines[k].strip()), "")
+                if next_nonblank != "---":
+                    out.append("")
+                    out.append("---")
+    return "\n".join(out)
+
+
 class GLFMValidator:
     """Deterministic sanitizer, rule validator, and GitLab HTML verifier for GLFM stress-test reports."""
 
@@ -188,8 +215,9 @@ class GLFMValidator:
         text = _process_tables_rtl(text)
         text = _upgrade_details_and_code_blocks(text)
 
-        # 7) Separate stuck </details>--- and remove consecutive duplicate --- lines
+        # 7) Separate stuck </details>---, enforce trailing --- after top-level </details>, and collapse duplicate ---
         text = re.sub(r"</details>\s*---", "</details>\n\n---", text)
+        text = _ensure_hr_after_top_details(text)
         text = re.sub(r"(?m)(?:^---\s*$\n+){2,}", "---\n\n", text)
 
         # 8) Ensure blank lines around --- before/after ## 🎯 نتیجه‌گیری نهایی
